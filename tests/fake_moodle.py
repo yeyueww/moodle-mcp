@@ -5,6 +5,9 @@ Times are relative to the moment the module is imported, so "overdue", "due soon
 """
 
 import time
+from datetime import datetime
+
+from moodle_mcp.timeutil import local_tz
 
 NOW = int(time.time())
 DAY = 86400
@@ -26,6 +29,25 @@ REPORT_HTML = ("<p>各位同學好，本學期期末報告以「電腦資訊相�
                "<p>四、 學術倫理 嚴禁抄襲：相似度過高者以 0 分計算。 生成式 AI 使用原則： 嚴禁由 AI 直接生成整段內文。</p>")
 EXAM_HTML = ('<table><tbody><tr><td><p><strong>Exam time</strong></p></td><td><p>2026/12/21 1:20 – 3:10 PM'
              '</p></td></tr><tr><td><p>Points</p></td><td><p>110 points</p></td></tr></tbody></table>')
+
+
+
+def month_day(timestamp):
+    """A date as teachers write it in announcements: "12/24"."""
+    moment = datetime.fromtimestamp(timestamp, local_tz())
+    return f"{moment.month}/{moment.day}"
+
+
+FINAL_AT = NOW + 7 * DAY
+MIDTERM_AT = NOW - 50 * DAY
+DISCRETE_POSTS = [
+    {"id": 11, "discussion": 11, "subject": "期末考時間與範圍", "userfullname": "Prof",
+     "message": f"<p>期末考時間：{month_day(FINAL_AT)}（第16週）10:20，範圍第六到八章。</p>"
+                f"<p>期中考（{month_day(MIDTERM_AT)}）成績已公布。</p>",
+     "created": NOW - 3 * DAY, "timemodified": NOW - 1 * DAY},
+]
+CALC_REPORT_POST = {"id": 3, "discussion": 3, "subject": "期末報告注意事項", "userfullname": "TA",
+                    "message": "<p>期末報告請用 PDF 繳交，並附上參考文獻。</p>", "created": NOW - 25 * DAY}
 
 COURSES = [
     {"id": CALC, "fullname": "115.1【資工系】CS161A001 微積分(上) Calculus (I)",
@@ -82,7 +104,9 @@ CONTENTS = {
             module(345791, "公告", "forum", 9002),
             module(362945, "syllabusMath202609", "resource", 7101, contents=pdf("syllabus.pdf", NOW - 99 * DAY))]},
         {"id": 8, "name": "11月 23日 - 11月 29日", "section": 12, "summary": "", "modules": [
-            module(377284, "7ppt", "resource", 7102, contents=pdf("Chapter7_m.pdf", NOW - 20 * DAY))]},
+            module(377284, "7ppt", "resource", 7102, contents=pdf("Chapter7_m.pdf", NOW - 20 * DAY)),
+            # The time is only inside the page.
+            module(377900, "期末考注意事項", "page", 7301)]},
         {"id": 6, "name": "09月 28日 - 10月 4日", "section": 4, "summary": "", "modules": [
             module(366020, "小考1個人成績", "assign", 56261)]},
     ],
@@ -131,6 +155,9 @@ ASSIGNMENTS = {
          "intro": "", "nosubmissions": 1},
     ],
 }
+# Handed in before its due date: no load left.
+ASSIGNMENTS[CALC].append({"id": 58900, "cmid": 0, "name": "Lab13", "duedate": NOW + 1 * DAY, "cutoffdate": 0,
+                          "intro": "", "nosubmissions": 0})
 
 
 def submission(status, graded=False, graded_at=0):
@@ -152,6 +179,7 @@ SUBMISSIONS = {
     60001: submission("submitted", graded=True, graded_at=NOW - 60 * DAY),
     60002: submission("submitted", graded=True, graded_at=NOW - 45 * DAY),
     60003: submission("submitted", graded=True, graded_at=NOW - 35 * DAY),
+    58900: submission("submitted"),
 }
 
 QUIZZES = {"quizzes": [{"id": 3001, "coursemodule": 376621, "course": CALC, "name": "Final Exam.",
@@ -163,6 +191,13 @@ GRADE_ITEMS = {"usergrades": [{"courseid": CALC, "userid": USER, "gradeitems": [
      "percentageformatted": "75.00 %", "weightformatted": "10.00 %", "feedback": ""},
     {"itemname": None, "itemtype": "course", "gradeformatted": "38.25", "graderaw": 38.25,
      "rangeformatted": "0–100", "percentageformatted": "38.25 %", "weightformatted": None, "feedback": None},
+]}]}
+# A course whose total is shown in points.
+DISCRETE_GRADE_ITEMS = {"usergrades": [{"courseid": DISCRETE, "userid": USER, "gradeitems": [
+    {"itemname": "小考1個人成績", "itemtype": "mod", "gradeformatted": "90.00", "rangeformatted": "0–100",
+     "percentageformatted": "90.00 %", "weightformatted": "25.00 %", "feedback": ""},
+    {"itemname": None, "itemtype": "course", "gradeformatted": "325.00", "graderaw": 325.0,
+     "rangeformatted": "0–400", "percentageformatted": "81.25 %", "weightformatted": None, "feedback": None},
 ]}]}
 
 
@@ -200,22 +235,37 @@ def respond(function, params=None):
                             "formattedtime": '<a href="https://m/calendar/view.php?view=day&amp;time=1">明天</a>, PM 11:59',
                             "description": "<p>Upload <b>one</b> PDF &amp; name it StudentID_HW5</p>",
                             "popupname": "微積分: HW5作業繳交截止", "timestart": NOW + 2 * DAY,
-                            "course": {"id": CALC, "courseimage": "data:..."}}]}
+                            "course": {"id": CALC, "courseimage": "data:..."}},
+                           # An assignment's event carries its whole description.
+                           {"id": 2, "name": "期末報告 is due", "url": "https://m/mod/assign/view.php?id=378728",
+                            "formattedtime": "", "description": REPORT_HTML, "popupname": "微積分: 期末報告 is due",
+                            "timestart": NOW + 13 * DAY, "course": {"id": CALC}},
+                           {"id": 3, "name": "Lab 期末考", "url": "https://m/calendar/view.php?view=day",
+                            "formattedtime": "", "description": "<p>Lab 期末考，請帶學生證</p>",
+                            "popupname": "微積分: Lab 期末考", "timestart": NOW + 5 * DAY,
+                            "course": {"id": CALC}}]}
     if name == "gradereport_overview_get_course_grades":
         return {"grades": [{"courseid": CALC, "grade": "38.25", "rawgrade": "38.25", "rank": None},
                            {"courseid": DISCRETE, "grade": "-", "rawgrade": None, "rank": None}]}
     if name == "gradereport_user_get_grade_items":
-        return GRADE_ITEMS
+        return DISCRETE_GRADE_ITEMS if int(params.get("courseid", 0)) == DISCRETE else GRADE_ITEMS
     if name == "mod_forum_get_forums_by_courses":
         forums = [{"id": 9001, "cmid": 345784, "course": CALC, "type": "news", "intro": "<p>一般消息與公告</p>"},
                   {"id": 9002, "cmid": 345791, "course": DISCRETE, "type": "news", "intro": ""}]
         return [f for f in forums if not ids or f["course"] in ids]
     if name == "mod_forum_get_forum_discussions":
+        if params.get("forumid") == "9002":
+            return {"discussions": DISCRETE_POSTS}
         if params.get("forumid") != "9001":
             return {"discussions": []}
         return {"discussions": [{"id": 1, "subject": "作業繳交與檔名格式", "userfullname": "TA",
-                                 "message": "<p>檔名格式為 學號_HW&lt;作業編號&gt;.pdf</p>", "created": NOW - 20 * DAY}]}
+                                 "message": "<p>檔名格式為 學號_HW&lt;作業編號&gt;.pdf</p>", "created": NOW - 20 * DAY},
+                                CALC_REPORT_POST]}
     if name == "core_course_get_updates_since":
+        if int(params["courseid"]) == DISCRETE:
+            # A new post: Moodle names the discussion but not when.
+            return {"instances": [{"contextlevel": "module", "id": 345791, "updates": [
+                {"name": "discussions", "itemids": [11]}]}], "warnings": []}
         if int(params["courseid"]) != CALC:
             return {"instances": [], "warnings": []}
         return {"instances": [

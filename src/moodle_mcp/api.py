@@ -17,7 +17,7 @@ from .activities import (
     short_description,
 )
 from .logger import logger
-from .timeutil import DAY, day_bounds, iso, now_ts, week_bounds, week_start
+from .timeutil import DAY, day_bounds, iso, local_tz, now_ts, week_bounds, week_start
 from .moodle import (
     INVALID_TOKEN_CODES,
     MOODLE_URL,
@@ -42,6 +42,7 @@ class UpcomingEvent(TypedDict):
     url: str
     description: str
     popupname: str
+    timestart: int
 
 
 class Course(TypedDict):
@@ -229,10 +230,16 @@ class CourseHealth(TypedDict):
     courseid: int
     coursename: str
     progress: float | None
+    # The course total as Moodle shows it: points in some courses ("325.00"), so see the range and percentage.
     grade: str | None
+    grade_range: str | None
+    grade_percentage: str | None
     unsubmitted_count: int
     overdue_count: int
+    # Assignments that take submissions.
     total_assignments: int
+    # Grade-only items ("期中考個人成績"): scores entered by the teacher, nothing to hand in.
+    grade_only_items: list[str]
     last_activity: str | None
 
 
@@ -249,13 +256,16 @@ class CourseProgress(TypedDict):
 class WeekLoad(TypedDict):
     week_start: str
     week_end: str
+    # Still to hand in; those already submitted are in submitted_count.
     assignment_count: int
+    submitted_count: int
     courses: list[str]
     load_level: str
 
 
 class StudyLoad(TypedDict):
     weeks: list[WeekLoad]
+    # Still to hand in, over all weeks.
     total_assignments: int
     heaviest_week: str | None
     average_per_week: float
@@ -342,7 +352,12 @@ class RelevantMaterials(TypedDict):
     assignment_id: int
     assignment_name: str
     course_name: str
+    # The assignment's own description (shortened) and page: the first thing to read.
+    assignment_description: str | None
+    assignment_url: str | None
     course_content_items: list[MaterialItem]
+    # Announcements of the course that share the assignment's words.
+    announcements: list[MaterialItem]
     search_results: list[MaterialItem]
     total_count: int
 
@@ -426,6 +441,7 @@ def get_upcoming_events() -> list[UpcomingEvent]:
             "url": event.get("url") or "",
             "description": _text(event.get("description")) or "",
             "popupname": _text(event.get("popupname"), plain=True) or "",
+            "timestart": event.get("timestart") or 0,
         }
         for event in data.get("events") or []
     ]
@@ -1110,6 +1126,8 @@ def get_recent_activity(since: int | None = None) -> list[RecentActivity]:
             changes = ", ".join(dict.fromkeys(UPDATE_NAMES.get(u.get("name"), u.get("name") or "changed")
                                               for u in updates))
             module = modules.get(inst.get("id")) or {}
+            if not when and module.get("modname") == "forum":
+                when = _forum_update_time(module, updates, since)
             if inst.get("contextlevel") == "module":
                 what = f"{_name(module.get('name')) or 'Activity ' + str(inst.get('id'))} ({module.get('modname', 'activity')})"
             else:
@@ -1132,6 +1150,31 @@ def get_recent_activity(since: int | None = None) -> list[RecentActivity]:
     activities.sort(key=lambda x: x["timestamp"], reverse=True)
     logger.info(f"Found {len(activities)} recent activities since {since}")
     return activities
+
+
+def _forum_update_time(module: dict, updates: list[dict], since: int) -> int:
+    """When a forum changed: core_course_get_updates_since names the discussions but gives no time.
+
+    The newest of those discussions (or, if they cannot be matched, of any changed since `since`).
+    0 if the forum cannot be read."""
+    if not module.get("instance"):
+        return 0
+    try:
+        data = get_moodle_api_data(APIFunction.mod_forum_get_forum_discussions,
+                                   params={"forumid": str(module["instance"]), "page": "0", "perpage": "20"})
+    except MoodleAPIError as e:
+        logger.warning(f"Could not read forum {module['instance']} for its update time: {e}")
+        return 0
+    discussions = data.get("discussions", []) if isinstance(data, dict) else data or []
+    itemids = {i for u in updates for i in u.get("itemids") or []}
+
+    def changed(d: dict) -> int:
+        return max(d.get("timemodified") or 0, d.get("modified") or 0, d.get("created") or 0)
+
+    # The discussion's id is "discussion" in this answer ("id" is its first post), "id" in some versions.
+    named = [changed(d) for d in discussions if d.get("discussion", d.get("id")) in itemids]
+    times = named or [t for t in map(changed, discussions) if t >= since]
+    return max(times, default=0)
 
 
 # ---------------------------------------------------------------------------
@@ -1223,7 +1266,8 @@ def get_course_health(courseid: int) -> CourseHealth:
     except MoodleAPIError as e:
         logger.warning(f"Could not fetch course content for course {courseid}: {e}")
 
-    assignments = [a for a in get_assignments(courseids=[courseid]) if not a["grade_only"]]
+    all_assignments = get_assignments(courseids=[courseid])
+    assignments = [a for a in all_assignments if not a["grade_only"]]
     statuses = _statuses(assignments)
 
     progress = None
@@ -1233,17 +1277,21 @@ def get_course_health(courseid: int) -> CourseHealth:
         except Exception as e:
             logger.warning(f"Could not work out progress for course {courseid}: {e}")
 
-    grade = None
+    # The course total from the user report, which also gives its range and percentage: the overview
+    # alone shows points in some courses ("325.00" out of 400), which read like a percentage.
+    grade = grade_range = grade_percentage = None
     try:
-        grade = _course_grade(_get_course_grades_overview(), courseid)
+        total = next((item for item in _get_course_grades_detail(courseid)
+                      if item["itemtype"] == "course" and item["grade"] and item["grade"].strip() != "-"), None)
+        if total:
+            grade, grade_range, grade_percentage = total["grade"], total["range"], total["percentage"]
     except Exception as e:
-        logger.warning(f"Could not fetch the grade overview: {e}")
+        logger.warning(f"Could not fetch grades for course {courseid}: {e}")
     if grade is None:
         try:
-            grade = next((item["grade"] for item in _get_course_grades_detail(courseid)
-                          if item["itemtype"] == "course" and item["grade"]), None)
+            grade = _course_grade(_get_course_grades_overview(), courseid)
         except Exception as e:
-            logger.warning(f"Could not fetch grades for course {courseid}: {e}")
+            logger.warning(f"Could not fetch the grade overview: {e}")
 
     unsubmitted = [a for a in assignments if a["id"] in statuses and not statuses[a["id"]]["submitted"]]
     overdue = [a for a in unsubmitted if 0 < a["duedate"] < now]
@@ -1257,9 +1305,12 @@ def get_course_health(courseid: int) -> CourseHealth:
         "coursename": course_name,
         "progress": progress,
         "grade": grade,
+        "grade_range": grade_range,
+        "grade_percentage": grade_percentage,
         "unsubmitted_count": len(unsubmitted),
         "overdue_count": len(overdue),
         "total_assignments": len(assignments),
+        "grade_only_items": [a["name"] for a in all_assignments if a["grade_only"]],
         "last_activity": iso(last),
     }
 
@@ -1299,13 +1350,15 @@ def get_course_progress(courseid: int | None = None) -> list[CourseProgress]:
 
 
 def get_study_load() -> StudyLoad:
-    """Assignments still to come (from this week on), counted per week."""
+    """Assignments still to hand in (from this week on), counted per week; those already handed in
+    are counted apart and add no load."""
     this_monday, _ = week_bounds()
     start = int(this_monday.timestamp())
     relevant = [a for a in get_assignments() if not a["grade_only"] and a["duedate"] >= start]
+    statuses = _statuses(relevant)
 
-    if not relevant:
-        return {"weeks": [], "total_assignments": 0, "heaviest_week": None, "average_per_week": 0.0}
+    def handed_in(a: Assignment) -> bool:
+        return bool(statuses.get(a["id"]) and statuses[a["id"]]["submitted"])
 
     week_map: dict[str, list[Assignment]] = defaultdict(list)
     for a in relevant:
@@ -1313,24 +1366,26 @@ def get_study_load() -> StudyLoad:
 
     weeks: list[WeekLoad] = []
     for monday, week_assignments in sorted(week_map.items()):
-        count = len(week_assignments)
+        pending = [a for a in week_assignments if not handed_in(a)]
+        count = len(pending)
         weeks.append(
             {
                 "week_start": monday,
                 "week_end": (datetime.fromisoformat(monday) + timedelta(days=6)).date().isoformat(),
                 "assignment_count": count,
-                "courses": sorted(set(a["coursename"] for a in week_assignments)),
-                "load_level": "light" if count <= 2 else "medium" if count <= 4 else "heavy",
+                "submitted_count": len(week_assignments) - count,
+                "courses": sorted(set(a["coursename"] for a in pending)),
+                "load_level": "none" if not count else "light" if count <= 2 else "medium" if count <= 4 else "heavy",
             }
         )
 
-    heaviest = max(weeks, key=lambda w: w["assignment_count"])
+    busy = [w for w in weeks if w["assignment_count"]]
     total = sum(w["assignment_count"] for w in weeks)
     return {
         "weeks": weeks,
         "total_assignments": total,
-        "heaviest_week": heaviest["week_start"],
-        "average_per_week": round(total / len(weeks), 1),
+        "heaviest_week": max(busy, key=lambda w: w["assignment_count"])["week_start"] if busy else None,
+        "average_per_week": round(total / len(weeks), 1) if weeks else 0.0,
     }
 
 
@@ -1352,7 +1407,8 @@ def daily_briefing() -> DailyBriefing:
 
     upcoming_events: list[UpcomingEvent] = []
     try:
-        upcoming_events = get_upcoming_events()
+        # An assignment's event carries its whole description: a summary keeps the start of it.
+        upcoming_events = [{**e, "description": _brief(e["description"]) or ""} for e in get_upcoming_events()]
     except Exception as e:
         logger.warning(f"Failed to fetch events for briefing: {e}")
 
@@ -1432,9 +1488,14 @@ def ask_moodle(question: str) -> MoodleAnswer:
     if named:
         answer.append("About " + ", ".join(c["fullname"] for c in named) + ".")
     if not sources:
-        sources = {"deadlines", "assignments", "exams", "announcements"} if named else {"deadlines", "courses"}
+        if window:  # "今天有什麼？"
+            sources = {"deadlines", "schedule"}
+        else:
+            sources = {"deadlines", "assignments", "exams", "announcements"} if named else {"deadlines", "courses"}
     if window and not sources & {"deadlines", "schedule", "assignments", "exams"}:
         sources.add("deadlines")
+    if window:
+        answer.append(f"Between {iso(window[0])[:10]} and {iso(window[1] - 1)[:10]}.")
 
     def in_window(timestamp: int | None) -> bool:
         return window is None or bool(timestamp and window[0] <= timestamp < window[1])
@@ -1476,25 +1537,57 @@ def ask_moodle(question: str) -> MoodleAnswer:
 
     def announcements():
         found = [a for c in named for a in get_course_announcements(c["id"])] if named else get_course_announcements()
-        items.extend({"type": "announcement", "data": a} for a in found[:5])
+        if window:
+            found = [a for a in found if in_window(a["date"])]
+        items.extend({"type": "announcement", "data": {**a, "message": _brief(a["message"]) or ""}}
+                     for a in found[:5])
         answer.append(f"{len(found)} announcement(s)." if found else "No announcements.")
 
     def schedule():
-        events = get_upcoming_events()
+        events = [e for e in get_upcoming_events() if in_window(e["timestart"])]
         if named:
-            events = [e for e in events if any(n.lower() in (e["popupname"] + e["name"]).lower()
-                                               for c in named for n in _course_names(c["fullname"]))] or events
-        items.extend({"type": "event", "data": e} for e in events[:10])
-        answer.append(f"{len(events)} upcoming calendar event(s).")
+            events = [e for e in events if _event_in_courses(e, named)]
+        items.extend({"type": "event", "data": {**e, "description": _brief(e["description"]) or ""}}
+                     for e in events[:10])
+        answer.append(f"{len(events)} calendar event(s)." if window else f"{len(events)} upcoming calendar event(s).")
 
     def exams():
-        found = _exams(courses)
-        words = [w for w in ("期中", "期末", "小考", "midterm", "final", "quiz") if w in q]
+        found = _exams(courses, named)
+        words = [w for group in (("期中", "midterm"), ("期末", "final"), ("小考", "quiz"))
+                 if any(w in q for w in group) for w in group]
         if words:
-            found = [e for e in found if any(w in f"{e['name']} {e['description'] or ''}".lower() for w in words)] or found
+            found = [e for e in found if any(w in (e.get("exam_word") or f"{e['name']} {e['description'] or ''}").lower()
+                                             for w in words)] or found
+        today = int(day_bounds()[0].timestamp())
+        if window:
+            inside = [e for e in found if in_window(e["time"])]
+            later = sorted((e for e in found if e["time"] >= window[1]), key=lambda e: e["time"])[:3]
+            items.extend({"type": "exam", "data": e} for e in inside[:10])
+            if inside:
+                answer.append(f"{len(inside)} exam(s) in that period: " + _exam_lines(inside) + ".")
+            else:
+                answer.append("No exams found in that period.")
+            if later and not inside:
+                items.extend({"type": "exam", "data": {**e, "after_the_period": True}} for e in later)
+                answer.append("The next ones: " + _exam_lines(later) + ".")
+            undated = [e for e in found if not e["time"] and not e["source"].startswith("quiz")][:3]
+            if undated:
+                items.extend({"type": "exam", "data": {**e, "time_unknown": True}} for e in undated)
+                answer.append("No date found for: " + "; ".join(e["name"] for e in undated)
+                              + " (open each to see when).")
+            return
+        upcoming = sorted((e for e in found if e["time"] >= today), key=lambda e: e["time"])
+        undated = [e for e in found if not e["time"]]
+        past = sorted((e for e in found if 0 < e["time"] < today), key=lambda e: -e["time"])
+        found = upcoming + undated + past
         items.extend({"type": "exam", "data": e} for e in found[:10])
-        answer.append(f"{len(found)} exam(s)/quiz(zes); times and rules are in each description."
-                      if found else "No quizzes on Moodle for this; exam details may be in announcements or files.")
+        if not found:
+            answer.append("No exams found in quizzes, the calendar or announcements; details may be in course files.")
+            return
+        answer.append(f"{len(found)} exam(s)/quiz(zes)"
+                      + (": " + _exam_lines(upcoming or undated) if upcoming or undated else ", all in the past")
+                      + ". Times come from Moodle's quiz settings, the calendar, or dates written in descriptions "
+                        "and announcements (see each item's source); check the item before relying on it.")
 
     def search():
         query = re.sub(_QUESTION_FILLER, " ", question)
@@ -1662,14 +1755,52 @@ def find_relevant_materials(assignid: int) -> RelevantMaterials:
         except Exception as e:
             logger.warning(f"Could not search course materials: {e}")
 
+    announcements: list[MaterialItem] = []
+    try:
+        announcements = _announcements_for(assignment)
+    except Exception as e:
+        logger.warning(f"Could not read announcements for course {assignment['courseid']}: {e}")
+
     return {
         "assignment_id": assignid,
         "assignment_name": assignment["name"],
         "course_name": assignment["coursename"],
+        "assignment_description": _brief(assignment.get("intro"), 600),
+        "assignment_url": f"{_site()}/mod/assign/view.php?id={assignment['cmid']}"
+                          if assignment["cmid"] and _site() else None,
         "course_content_items": content_items,
+        "announcements": announcements,
         "search_results": search_results,
-        "total_count": len(content_items) + len(search_results),
+        "total_count": len(content_items) + len(announcements) + len(search_results),
     }
+
+
+def _announcements_for(assignment: Assignment, limit: int = 5) -> list[MaterialItem]:
+    """Announcements of the assignment's course that share most of the words of its name
+    (期末報告: 期末 and 報告), or that name it outright."""
+    keywords = _keywords(assignment["name"])
+    if not keywords:
+        return []
+    found: list[tuple[float, MaterialItem]] = []
+    for post in get_course_announcements(assignment["courseid"]):
+        text = f"{post['subject']} {post['message']}"
+        score = 1.0 if assignment["name"].lower() in text.lower() else _keyword_score(text, keywords)
+        if score < 0.6:
+            continue
+        lowered = post["message"].lower()
+        position = min((p for p in (lowered.find(k) for k in keywords) if p >= 0), default=0)
+        found.append((score, {
+            "title": post["subject"],
+            "type": "forum",
+            "course_name": assignment["coursename"],
+            "relevance_score": round(score, 2),
+            "url": None,
+            "description": _snippet(post["message"], position) if post["message"] else None,
+            "section": None,
+            "reason": f"announcement of {post['date_formatted'][:10] or 'unknown date'} sharing the assignment's words",
+        }))
+    found.sort(key=lambda f: -f[0])
+    return [item for _, item in found[:limit]]
 
 
 # ---------------------------------------------------------------------------
@@ -2354,13 +2485,16 @@ _QUESTION_KEYWORDS: dict[str, list[str]] = {
     "assignments": ["assignment", "homework", "task", "project", "作業", "報告", "實驗", "專題", "待辦",
                     "要做", "завдання", "робот", "практ"],
     "announcements": ["announcement", "news", "notice", "forum", "公告", "通知", "消息", "討論區", "оголошення"],
-    "schedule": ["schedule", "calendar", "event", "upcoming", "timetable", "today", "tomorrow", "this week",
-                 "next week", "行事曆", "行程", "活動", "今天", "明天", "本週", "這週", "這周", "下週", "下周",
-                 "розклад"],
+    # Words for a time (今天, 這週) set the window, not a source: "這週有什麼考試" asks about exams.
+    "schedule": ["schedule", "calendar", "event", "upcoming", "timetable", "行事曆", "行程", "活動", "розклад"],
     "exams": ["exam", "quiz", "midterm", "final", "test", "考試", "考", "期中", "期末", "小考", "測驗"],
     "search": ["search", "find", "look for", "material", "slides", "resource", "找", "搜尋", "講義", "投影片",
                "教材", "檔案", "資料", "знайти", "пошук"],
 }
+
+_COMMON_WORDS = ({w for words in _QUESTION_KEYWORDS.values() for w in words} | _STOP_BIGRAMS
+                 | {"作業", "資料", "報告", "實驗", "專題", "程式", "計算", "系統", "基礎", "導論", "概論", "應用",
+                    "設計", "管理", "工程", "科學", "研究", "專案", "實務", "通識", "英文", "中文", "體育"})
 
 _QUESTION_FILLER = r"請問|幫我|可以|一下|我的|我們|什麼|甚麼|哪些|哪裡|嗎|呢|的|了|有|是|在|？|\?|。|，|,|！|!"
 
@@ -2369,6 +2503,11 @@ def _course_names(fullname: str) -> list[str]:
     """Ways a student might name a course: "115.1【資工系】CS161A001 微積分(上) Calculus (I)" -> 微積分, calculus."""
     name = re.sub(r"【[^】]*】|\[[^\]]*\]|\b[A-Z]{2,}\d[\dA-Z]{3,}\b|^\s*[\d.]+", " ", fullname)
     names = [run for run in re.findall(f"[{_CJK}]{{2,}}", name)]
+    # Short forms of a name of four or more characters: its first two characters (離散 for 離散數學)
+    # and its first character with the first of its last two (線代, 資結, 計概). Not a short form that
+    # is an everyday word in questions: 作業 is not 作業系統, 資料 is not 資料結構.
+    short = [form for run in names if len(run) >= 4 for form in (run[:2], run[0] + run[-2])]
+    names += [form for form in dict.fromkeys(short) if form not in _COMMON_WORDS and form not in names]
     english = re.sub(r"\([^)]*\)|（[^）]*）", " ", re.sub(f"[{_CJK}]+", " ", name))
     english = " ".join(re.findall(r"[A-Za-z][A-Za-z&]+", english)).lower()
     if len(english) >= 4:
@@ -2393,23 +2532,187 @@ def _question_window(question: str) -> tuple[int, int] | None:
     return int(start.timestamp()), int(end.timestamp())
 
 
-def _exams(courses: list[Course]) -> list[dict]:
-    """Quizzes and exams in the given courses, with their descriptions and times."""
+SUMMARY_CHARS = 300
+
+# Words that name an exam (not 期末報告, a report).
+_EXAM_WORDS = re.compile(r"期[中末]考|[段小會]考|考試|測驗|\bexam(?:s|ination)?\b|\bmidterms?\b|\bquiz(?:zes)?\b", re.I)
+
+# Named for an exam but about something after it: solutions, answers, scores.
+_AFTER_EXAM = re.compile(r"解答|答案|詳解|檢討|成績|分數|solution|answer|\bkey\b|score|grade", re.I)
+
+# 2026/12/24, 2026年12月24日, and the Republic of China years used in Taiwan: 115/12/24, 115年12月24日.
+_FULL_DATE = re.compile(r"(?<!\d)(20\d{2}|1[01]\d)\s*[/\-.年]\s*(\d{1,2})\s*[/\-.月]\s*(\d{1,2})(?!\d)\s*日?")
+_SHORT_DATE = re.compile(r"(?<![\d/.])(\d{1,2})\s*(?:/|月)\s*(\d{1,2})(?:\s*日|(?![\d/]))")
+_CLOCK = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})")
+
+
+def _brief(text: str | None, limit: int = SUMMARY_CHARS) -> str | None:
+    """The start of a long text, for summaries; the tool that gives the item has all of it."""
+    if not text or len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + " …"
+
+
+def _event_in_courses(event: UpcomingEvent, courses: list[Course]) -> bool:
+    label = (event["popupname"] + " " + event["name"]).lower()
+    return any(n.lower() in label for c in courses for n in _course_names(c["fullname"]))
+
+
+def _dates_in(text: str, reference: int) -> list[tuple[int, int]]:
+    """Dates written in a text ("2026/12/21 1:20", "12月24日", "12/24 (四) 10:20"), as (position, timestamp).
+
+    A date without a year takes the year that puts it nearest the reference time (when the text
+    was posted). A time of day just after the date is used; otherwise the date's midnight."""
+    found: list[tuple[int, int]] = []
+    ref = datetime.fromtimestamp(reference or now_ts(), local_tz())
+    taken: list[tuple[int, int]] = []
+
+    def clock(after: str) -> tuple[int, int]:
+        match = _CLOCK.search(after[:25])
+        if not match or not 0 <= int(match[1]) <= 23 or not 0 <= int(match[2]) <= 59:
+            return 0, 0
+        hour = int(match[1])
+        # "1:20 – 3:10 PM": the PM of a range is written once, after its end.
+        if hour < 12 and re.search(r"pm|下午|晚上", after[:match.end() + 12], re.I):
+            hour += 12
+        return hour, int(match[2])
+
+    def add(position: int, end: int, year: int, month: int, day: int):
+        try:
+            hour, minute = clock(text[end:])
+            moment = datetime(year, month, day, hour, minute, tzinfo=local_tz())
+        except ValueError:
+            return
+        found.append((position, int(moment.timestamp())))
+
+    for match in _FULL_DATE.finditer(text):
+        taken.append(match.span())
+        year = int(match[1])
+        add(match.start(), match.end(), year + 1911 if year < 1000 else year, int(match[2]), int(match[3]))
+    for match in _SHORT_DATE.finditer(text):
+        if any(a <= match.start() < b for a, b in taken):
+            continue
+        month, day = int(match[1]), int(match[2])
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            continue
+        years = []
+        for year in (ref.year - 1, ref.year, ref.year + 1):
+            try:
+                years.append((abs((datetime(year, month, day, tzinfo=local_tz()) - ref).days), year))
+            except ValueError:
+                pass
+        if years:
+            add(match.start(), match.end(), min(years)[1], month, day)
+    return sorted(found)
+
+
+def _exam_date(text: str, position: int, reference: int) -> int:
+    """The date written nearest an exam word, looking a little before it and further after it.
+
+    A date just after 改至 / 延至 / 調整為 / "moved to" wins: "原定 12/17 改至 12/24" means 12/24."""
+    dates = [(p, t) for p, t in _dates_in(text, reference) if position - 60 <= p <= position + 150]
+    moved = [t for p, t in dates if _MOVED_TO.search(text[max(0, p - 12):p])]
+    if moved:
+        return moved[-1]
+    near = [(abs(p - position) if p >= position else 2 * (position - p), t) for p, t in dates]
+    return min(near)[1] if near else 0
+
+
+_MOVED_TO = re.compile(r"改[至到為成在]|延[至到後]|順延[至到]?|調整[至到為成]|更改[為至]|moved to|postponed to|"
+                       r"rescheduled (?:to|for)", re.I)
+
+
+def _exam_lines(exams: list[dict], limit: int = 3) -> str:
+    return "; ".join(f"{e['name']} ({_course_names(e['course'])[0] if _course_names(e['course']) else e['course']}): "
+                     f"{e['when'] or 'time not given'}" for e in exams[:limit])
+
+
+def _exam(name: str, course: str, when: int, source: str, description: str | None, url: str | None,
+          **extra) -> dict:
+    return {"name": name, "course": course, "time": when, "when": iso(when), "source": source,
+            "description": _brief(description), "url": url, **extra}
+
+
+def _exams(courses: list[Course], named: list[Course] | None = None) -> list[dict]:
+    """Exams in the given courses, each with a time where one can be found, from three places:
+    quizzes, calendar events named as exams, and announcements that mention an exam with a date.
+
+    "time" is 0 when none is given. Times from text are read from the date nearest the word
+    for an exam, so the source says where each came from."""
     if not courses:
         return []
     names = {c["id"]: c["fullname"] for c in courses}
+    exams: list[dict] = []
+
     data = get_moodle_api_data(APIFunction.mod_quiz_get_quizzes_by_courses,
                                params=format_moodle_array_params("courseids", list(names)))
-    exams = []
     for quiz in data.get("quizzes") or []:
-        exams.append({
-            "name": _text(quiz.get("name"), plain=True) or "",
-            "course": names.get(quiz.get("course"), ""),
-            "description": short_description(quiz.get("intro")),
-            "opens": iso(quiz.get("timeopen")),
-            "closes": iso(quiz.get("timeclose")),
-            "time_limit_minutes": (quiz.get("timelimit") or 0) // 60 or None,
-            "courseid": quiz.get("course"),
-            "moduleid": quiz.get("coursemodule"),
-        })
+        intro = html_to_text(quiz.get("intro")) or ""
+        dates = _dates_in(intro, now_ts())
+        when = quiz.get("timeopen") or quiz.get("timeclose") or (dates[0][1] if dates else 0)
+        source = "quiz settings" if quiz.get("timeopen") or quiz.get("timeclose") else \
+            "a date in the quiz description" if when else "quiz (no time set)"
+        exams.append(_exam(_text(quiz.get("name"), plain=True) or "", names.get(quiz.get("course"), ""), when,
+                           source, short_description(quiz.get("intro")), None,
+                           opens=iso(quiz.get("timeopen")), closes=iso(quiz.get("timeclose")),
+                           time_limit_minutes=(quiz.get("timelimit") or 0) // 60 or None,
+                           courseid=quiz.get("course"), moduleid=quiz.get("coursemodule")))
+
+    # Pages, files and labels named for an exam ("Lab 期末考公告"): the date is often only inside,
+    # so it is read from the name and description when written there, else left unknown.
+    quiz_modules = {e.get("moduleid") for e in exams}
+    for course in courses:
+        try:
+            sections = _raw_contents(course["id"])
+        except MoodleAPIError as e:
+            logger.warning(f"Could not read course {course['id']} for exams: {e}")
+            continue
+        for module in _modules(sections).values():
+            name = _name(module.get("name"))
+            if module["id"] in quiz_modules or module.get("modname") in ("assign", "quiz") \
+                    or module.get("uservisible") is False or not _EXAM_WORDS.search(name) \
+                    or _AFTER_EXAM.search(name):
+                continue
+            description = html_to_text(module.get("description")) or ""
+            dates = _dates_in(f"{name}\n{description}", module.get("added") or now_ts())
+            exams.append(_exam(name, course["fullname"], dates[0][1] if dates else 0,
+                               f"a date in the {module.get('modname')}'s name or description" if dates
+                               else f"{module.get('modname')} on the course page (open it for the time)",
+                               description, module.get("url"), courseid=course["id"], moduleid=module["id"]))
+
+    try:
+        events = get_upcoming_events()
+    except Exception as e:
+        logger.warning(f"Could not read the calendar for exams: {e}")
+        events = []
+    for event in events:
+        if not _EXAM_WORDS.search(event["name"]) or (named and not _event_in_courses(event, named)):
+            continue
+        course = next((c["fullname"] for c in courses if _event_in_courses(event, [c])), "")
+        if any(e["name"] == event["name"] and e["time"] == event["timestart"] for e in exams):
+            continue
+        exams.append(_exam(event["name"], course, event["timestart"], "calendar", event["description"],
+                           event["url"] or None))
+
+    try:
+        announcements = ([a for c in named for a in get_course_announcements(c["id"])] if named
+                         else [a for a in get_course_announcements() if a["course"] in names.values()])
+    except Exception as e:
+        logger.warning(f"Could not read announcements for exams: {e}")
+        announcements = []
+    for post in announcements:
+        text = f"{post['subject']}\n{post['message']}"
+        times: dict[int, tuple[int, str]] = {}  # time -> where the exam word is, and the word
+        for match in _EXAM_WORDS.finditer(text):
+            when = _exam_date(text, match.start(), post["date"])
+            times.setdefault(when, (match.start(), match[0]))
+        if len(times) > 1:
+            times.pop(0, None)
+        for when, (position, word) in times.items():
+            snippet = _snippet(text, position, before=40, after=160)
+            # One post can name several exams ("期末考 12/24 … 期中考成績"): each is its own item.
+            exams.append(_exam(f"{word}（{post['subject']}）", post["course"], when,
+                               f"announcement of {iso(post['date'])[:10] if post['date'] else 'unknown date'}"
+                               + ("" if when else " (no date found near the exam)"),
+                               snippet, None, announcement_id=post["id"], exam_word=word))
     return exams

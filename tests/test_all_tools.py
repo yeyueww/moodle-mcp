@@ -106,14 +106,18 @@ def test_times_are_in_the_local_time_zone():
 
 def test_recent_activity_names_the_activity_and_when_it_changed():
     data, _ = run("get_recent_activity")
-    assert [a["description"] for a in data] == [
-        "HW4 (assign): grades changed",
-        "Slides for 20261207 (resource): file updated, settings changed",
-        "公告 (forum): new or changed discussions (time not given by Moodle)",
+    assert [(a["course"][:6], a["description"]) for a in data] == [
+        ("115.1【", "公告 (forum): new or changed discussions"),
+        ("115.1【", "HW4 (assign): grades changed"),
+        ("115.1【", "Slides for 20261207 (resource): file updated, settings changed"),
+        ("115.1【", "公告 (forum): new or changed discussions (time not given by Moodle)"),
     ]
+    # Moodle names the new discussion but gives no time: the discussion has one.
+    assert "離散數學" in data[0]["course"] and data[0]["timestamp"] == fake.NOW - fake.DAY
+    # Discussions that are not the changed one, and none changed in the week: no time to give.
     assert data[-1]["timestamp"] == 0 and data[-1]["timestamp_formatted"] is None
-    assert data[0]["timestamp"] == fake.NOW - 2 * fake.DAY
-    assert data[0]["url"] == "https://m/mod/assign/view.php?id=376616"
+    assert data[1]["timestamp"] == fake.NOW - 2 * fake.DAY
+    assert data[1]["url"] == "https://m/mod/assign/view.php?id=376616"
 
 
 def test_course_health_has_progress_grade_and_last_activity():
@@ -169,7 +173,8 @@ def test_text_fields_are_text_not_html():
             assert "<" not in (item[field] or "").replace("<作業編號>", ""), (name, field, item[field])
             assert "&amp;" not in (item[field] or "") and "&lt;" not in (item[field] or "")
     announcements, _ = run("get_course_announcements")
-    assert "學號_HW<作業編號>.pdf" in announcements[0]["message"]
+    post = next(a for a in announcements if a["subject"] == "作業繳交與檔名格式")
+    assert "學號_HW<作業編號>.pdf" in post["message"]
     assignments, _ = run("get_assignments")
     hw4 = next(a for a in assignments if a["name"] == "HW4")
     assert hw4["intro"] == "Due date: Dec. 4　繳交期限：\n\nTotal: 4 pts　總分：4 分"
@@ -427,3 +432,95 @@ def test_the_other_course_changes_no_summary():
     assert progress[0]["progress_percentage"] == 100.0 and progress[0]["basis"] == "assignments submitted"
     tasks, _ = run("get_actionable_tasks")
     assert not any(t["course"].startswith("115.1【資工系】CS1003399") for t in tasks)
+
+
+# Found when the summary tools were tried against the real site (Dec 2026).
+
+def test_this_week_means_this_week_for_exams():
+    from moodle_mcp.timeutil import week_bounds
+    monday, next_monday = (int(t.timestamp()) for t in week_bounds())
+    data, _ = run("ask_moodle", {"question": "這週有什麼考試"})
+    assert data["data_sources"] == ["exams"]  # 這週 narrows the time, it asks for no calendar dump
+    inside = [i["data"] for i in data["relevant_items"]
+              if not i["data"].get("after_the_period") and not i["data"].get("time_unknown")]
+    assert all(monday <= e["time"] < next_monday for e in inside)
+    assert not any("期中考" in e["name"] for e in inside)  # the midterm was weeks ago
+    if not inside:  # then the next exams are named, marked as after the period
+        assert "The next ones" in data["answer"] and data["relevant_items"]
+    data, _ = run("ask_moodle", {"question": "下週有什麼考試"})
+    names = [i["data"]["name"] for i in data["relevant_items"]]
+    assert all(i["type"] == "exam" for i in data["relevant_items"])
+    assert "期末報告 is due" not in names
+
+
+def test_an_exam_date_is_read_from_an_announcement():
+    data, _ = run("ask_moodle", {"question": "離散期末考什麼時候"})
+    assert "離散數學" in data["answer"]
+    exams = [i["data"] for i in data["relevant_items"] if i["type"] == "exam"]
+    from datetime import datetime
+    from moodle_mcp.timeutil import local_tz
+    final = datetime.fromtimestamp(fake.FINAL_AT, local_tz()).replace(hour=10, minute=20, second=0, microsecond=0)
+    assert [e["time"] for e in exams][:1] == [int(final.timestamp())]
+    assert exams[0]["source"].startswith("announcement") and "期中考" not in exams[0]["name"]
+
+
+def test_the_time_of_a_range_takes_its_pm():
+    times = api._dates_in("Exam time 2026/12/21 1:20 – 3:10 PM", fake.NOW)
+    assert api.iso(times[0][1]).startswith("2026-12-21T13:20")
+
+
+def test_handed_in_assignments_add_no_load():
+    data, _ = run("get_study_load")
+    lab13_week = next(w for w in data["weeks"] if w["submitted_count"])
+    assert lab13_week["submitted_count"] == 1
+    assert data["total_assignments"] == 2  # HW5 and 期末報告; Lab13 is handed in
+
+
+def test_course_health_counts_grade_only_items_and_gives_the_range():
+    data, _ = run("get_course_health", {"courseid": fake.DISCRETE})
+    assert data["total_assignments"] == 0 and data["grade_only_items"] == ["小考1個人成績"]
+    assert (data["grade"], data["grade_range"], data["grade_percentage"]) == ("325.00", "0–400", "81.25 %")
+
+
+def test_materials_start_with_the_assignment_and_its_announcements():
+    data, _ = run("find_relevant_materials", {"assignid": 58753})
+    assert data["assignment_description"].startswith("各位同學好")
+    assert data["assignment_url"] is None or "378728" in data["assignment_url"]
+    assert [a["title"] for a in data["announcements"]] == ["期末報告注意事項"]
+
+
+def test_summaries_shorten_long_descriptions():
+    briefing, _ = run("daily_briefing")
+    assert max(len(e["description"]) for e in briefing["upcoming_events"]) <= api.SUMMARY_CHARS + 2
+    answer, _ = run("ask_moodle", {"question": "微積分有什麼公告和行事曆"})
+    for item in answer["relevant_items"]:
+        text = item["data"].get("message") or item["data"].get("description") or ""
+        assert len(text) <= api.SUMMARY_CHARS + 2
+
+
+def test_short_course_names_are_not_everyday_words():
+    assert "作業" not in api._course_names("115.1【資工系】CS3101 作業系統 Operating Systems")
+    assert "資料" not in api._course_names("115.1【資工系】CS2001 資料結構")
+    assert {"線代", "計概", "資結"} <= {n for f in ("115.1 線性代數", "115.1 計算機概論", "115.1 資料結構")
+                                      for n in api._course_names(f)}
+
+
+def test_exam_dates_in_taiwanese_years_and_no_exam_in_example():
+    [(_, when)] = api._dates_in("期末考 115/12/24 下午2:20", fake.NOW)
+    assert api.iso(when).startswith("2026-12-24T14:20")
+    assert not api._EXAM_WORDS.search("for example, see the examples")
+    assert api._EXAM_WORDS.search("段考") and api._EXAM_WORDS.search("Exam 2")
+
+
+def test_a_page_named_for_an_exam_is_listed_without_inventing_a_time():
+    data, _ = run("ask_moodle", {"question": "離散期末考什麼時候"})
+    page = next(i["data"] for i in data["relevant_items"] if i["data"]["name"] == "期末考注意事項")
+    assert page["time"] == 0 and "open it" in page["source"]
+    # A quiz's solutions are not an exam.
+    data, _ = run("ask_moodle", {"question": "微積分有什麼考試"})
+    assert not any("Solution" in i["data"]["name"] for i in data["relevant_items"])
+
+
+def test_a_moved_exam_takes_its_new_date():
+    text = "期末考原定 12/17 舉行，因故改至 12/24 10:20。"
+    assert api.iso(api._exam_date(text, 0, fake.NOW))[5:16] == "12-24T10:20"

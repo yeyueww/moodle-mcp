@@ -59,8 +59,8 @@ The server exposes the following tools.
 | --- | --- |
 | `get_grades` | Get a grade overview for all courses, or detailed grades for one course |
 | `get_course_progress` | Get progress and completion for one course or all courses |
-| `get_course_health` | Health check for a course: progress, grades, unsubmitted and overdue counts |
-| `get_study_load` | Analyze assignment distribution by week to identify heavy weeks |
+| `get_course_health` | Health check for a course: progress, course total with range and percentage, unsubmitted and overdue counts, grade-only items |
+| `get_study_load` | Assignments still to hand in, per week, to identify heavy weeks (handed-in ones are counted apart) |
 
 ### Aggregated overviews
 
