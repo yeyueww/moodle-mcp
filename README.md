@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> This repository is designed for use with the National Taiwan University of Science and Technology (NTUST) Single Sign-On (SSO) system; therefore, it may not function on other Moodle sites.
+
 [![MseeP.ai Security Assessment Badge](https://mseep.net/pr/loyaniu-moodle-mcp-badge.png)](https://mseep.ai/app/loyaniu-moodle-mcp)
 
 # Moodle-MCP
