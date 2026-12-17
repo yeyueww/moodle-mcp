@@ -2580,6 +2580,7 @@ _EXAM_KINDS = [("final", re.compile(r"期末|final", re.I)), ("midterm", re.comp
 _NOT_EXAM_DAY = re.compile(r"停課|溫書|放假|補課|補假|成績|公布|公佈|截止|繳交|報告|作業|領取|考卷|閱卷|詢問|"
                            r"review|grades?|deadline|\bdue\b|no class|office hours?", re.I)
 # Where a notice gives the exam's time apart from its date: "12/22(二)…考試時間為上課時間(13:20~16:20)".
+_ATTENDANCE = re.compile(r"點名|出席|簽到|attendance|roll ?call", re.I)
 _EXAM_TIME_WORDS = re.compile(r"考試時間|測驗時間|開始考試|開始作答|exam time|time of the exam|exam will start", re.I)
 _CLAUSE_END = "，。；;！？!?\n、"
 MAX_EXAM_FILES = 4
@@ -2685,20 +2686,27 @@ def _clause(text: str, position: int) -> str:
 
 
 def _date_context(text: str, position: int) -> str:
-    """What a date is said about: its clause, the clause before it in the same sentence ("想看考卷的
-    同學，請於 11/19…"), and a short clause after it that has no date of its own ("12/23（三），停課溫書";
-    not "期末考 12/24，成績 1/5 公布", where the next clause is about its own date)."""
+    """What a date is said about, to check against _NOT_EXAM_DAY: its own clause, and the clause
+    before it in the same sentence when that one names neither an exam nor a date ("想看考卷的同學，
+    請於 11/19…"; not "第四次小考成績已公布，12/9 將舉行第五次小考", which is about another quiz)."""
     own = _clause(text, position)
     start = text.find(own, max(0, position - len(own)))
-    context = own
     if start > 0 and text[start - 1] not in "。；;！？!?\n":
-        context = _clause(text, start - 1) + context
-    end = start + len(own)
-    if end < len(text) and text[end] not in "。；;！？!?\n":
-        after = _clause(text, end + 1)
-        if len(after) <= 12 and not (_SHORT_DATE.search(after) or _FULL_DATE.search(after)):
-            context += after
-    return context
+        before = _clause(text, start - 1)
+        if not (_EXAM_WORDS.search(before) or _SHORT_DATE.search(before) or _FULL_DATE.search(before)):
+            return before + own
+    return own
+
+
+def _day_off_after(text: str, position: int) -> bool:
+    """Whether the clause right after a date's says the day is a day off: "12/23（三）期末考週，停課溫書".
+    Only words for a day off count there: "12/24 期末考，地點另行公布" is still the exam's day."""
+    own = _clause(text, position)
+    end = text.find(own, max(0, position - len(own))) + len(own)
+    return end < len(text) and text[end] not in "。；;！？!?\n" and bool(_DAY_OFF.search(_clause(text, end + 1)))
+
+
+_DAY_OFF = re.compile(r"停課|溫書|放假|補假|no class|day off", re.I)
 
 
 def _exam_kind(text: str) -> str:
@@ -2711,7 +2719,8 @@ def _date_candidates(text: str, position: int, dates: list[tuple[int, int]]) -> 
     before it). A date in a clause about another day ("12/23 停課溫書") is not the exam's."""
     found = []
     for p, t in dates:
-        if not position - 60 <= p <= position + 150 or _NOT_EXAM_DAY.search(_date_context(text, p)):
+        if not position - 60 <= p <= position + 150 or _NOT_EXAM_DAY.search(_date_context(text, p)) \
+                or _day_off_after(text, p):
             continue
         moved = bool(_MOVED_TO.search(text[max(0, p - 12):p]))
         distance = p - position if p >= position else 2 * (position - p)
@@ -2759,7 +2768,8 @@ def _exam_mentions(text: str, reference: int) -> list[dict]:
         days: dict[str, tuple] = {}
         for candidate, match in candidates:
             days.setdefault(iso(candidate[3])[:10], (candidate, match))
-        chosen = [candidates[0]] if kind in ("final", "midterm") else list(days.values())
+        # One per day: a course can have two midterms ("期中考一 10/15、期中考二 11/26").
+        chosen = list(days.values())
         mentions += [{"kind": kind, "word": m[0], "time": _with_exam_time(text, c[3], m.start()),
                       "position": m.start()} for c, m in chosen]
     return mentions
@@ -2812,7 +2822,8 @@ def _exams(courses: list[Course], named: list[Course] | None = None) -> list[dic
                                params=format_moodle_array_params("courseids", list(names)))
     for quiz in data.get("quizzes") or []:
         name = _text(quiz.get("name"), plain=True) or ""
-        if _NOT_AN_EXAM.search(name):
+        # A quiz activity is taken, whatever it is called ("Practice Quiz"), unless it only takes attendance.
+        if _ATTENDANCE.search(name):
             continue
         intro = html_to_text(quiz.get("intro")) or ""
         dates = _dates_in(intro, now_ts())
@@ -2942,19 +2953,4 @@ def _merge_exams(exams: list[dict]) -> list[dict]:
         else:
             kept[key] = exam
 
-    # A course has one midterm and one final. Other dates found for one (when to see the papers,
-    # in a post about the scores) lose to the date most places give, and are listed with it.
-    result: list[dict] = []
-    groups: dict[tuple, list[dict]] = defaultdict(list)
-    for (course, kind, day), exam in kept.items():
-        if kind in ("final", "midterm") and day:
-            groups[(course, kind)].append(exam)
-        else:
-            result.append(exam)
-    for group in groups.values():
-        group.sort(key=lambda e: (-1 - len(e.get("also_from", [])), rank(e)))
-        winner = group[0]
-        if group[1:]:
-            winner["other_dates"] = [{"when": e["when"], "source": e["source"]} for e in group[1:]]
-        result.append(winner)
-    return result
+    return list(kept.values())

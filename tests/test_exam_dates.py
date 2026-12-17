@@ -82,3 +82,34 @@ def test_lists_solutions_and_quiz_papers_are_not_exams_nor_read(exams):
     found, read = exams
     assert not any(e["course"] == CALC for e in found.values())
     assert read == [7]  # only the notice; a quiz paper's 1/2 is not a date
+
+
+# Texts the rules above must not get wrong, though nothing on the site was written this way.
+
+def mentions(text):
+    return sorted((m["kind"], api.iso(m["time"])[5:16] if m["time"] else None)
+                  for m in api._exam_mentions(text, ts("2026-12-01")))
+
+
+def test_a_post_about_scores_can_announce_the_next_quiz():
+    assert ("quiz", "12-09T00:00") in mentions("第四次小考的成績已公布，12/9(三) 將舉行第五次小考。")
+
+
+def test_a_place_to_be_announced_does_not_move_the_exam():
+    assert mentions("12/24（四）期末考，地點另行公布。") == [("final", "12-24T00:00")]
+
+
+def test_two_midterms_in_one_course_are_both_kept():
+    assert mentions("期中考一：10/15 10:20。期中考二：11/26 10:20。") == [
+        ("midterm", "10-15T10:20"), ("midterm", "11-26T10:20")]
+
+
+def test_a_practice_quiz_activity_is_still_a_quiz(monkeypatch):
+    monkeypatch.setattr(api, "_raw_contents", lambda courseid: [])
+    monkeypatch.setattr(api, "get_upcoming_events", lambda: [])
+    monkeypatch.setattr(api, "get_course_announcements", lambda courseid=None: [])
+    monkeypatch.setattr(api, "get_moodle_api_data", lambda *a, **k: {"quizzes": [
+        {"name": "Practice Quiz", "course": 1, "timeopen": ts("2026-12-21"), "timeclose": 0, "intro": ""},
+        {"name": "Attendance check", "course": 1, "timeopen": ts("2026-12-21"), "timeclose": 0, "intro": ""}]})
+    found = api._exams([{"id": 1, "fullname": CALC}])
+    assert [e["name"] for e in found] == ["Practice Quiz"]
