@@ -146,7 +146,8 @@ def get_course_announcements(courseid: int | None = None) -> list[api.CourseAnno
 
 @mcp.tool()
 def get_course_health(courseid: int) -> api.CourseHealth:
-    """Overall health check for a course: progress, grades, unsubmitted/overdue counts"""
+    """Overall health check for a course: progress, the course total with its range and percentage,
+    unsubmitted/overdue counts, and the grade-only items (scores with nothing to hand in) by name"""
     return api.get_course_health(courseid)
 
 
@@ -159,7 +160,8 @@ def get_course_progress(courseid: int | None = None) -> list[api.CourseProgress]
 
 @mcp.tool()
 def get_study_load() -> api.StudyLoad:
-    """Assignments still to come, from this week on, counted per week (Monday to Sunday), with the heaviest week"""
+    """Assignments still to hand in, from this week on, counted per week (Monday to Sunday), with the heaviest
+    week. Those already handed in add no load and are counted apart (submitted_count)"""
     return api.get_study_load()
 
 
@@ -181,7 +183,8 @@ def weekly_review() -> api.WeeklyReview:
 def ask_moodle(question: str) -> api.MoodleAnswer:
     """Ask a question in English or Chinese about deadlines, grades, courses, assignments, announcements,
     the calendar, exams or course materials. A course named in the question and words like today, tomorrow,
-    this week or next week (今天, 明天, 這週, 下週) narrow the results."""
+    this week or next week (今天, 明天, 這週, 下週) narrow the results. Exams come from quizzes, calendar events
+    and dates written in announcements; each says its source. Long texts are shortened."""
     return api.ask_moodle(question)
 
 
@@ -201,8 +204,8 @@ def extract_assignment_requirements(assignid: int) -> api.AssignmentRequirements
 
 @mcp.tool()
 def find_relevant_materials(assignid: int) -> api.RelevantMaterials:
-    """Course materials that may go with an assignment, each with the reason it was picked: files attached
-    to the assignment, materials in its section or the few sections before it (not when it sits in a
+    """The assignment's own description and page, then course materials that may go with it, each with the
+    reason it was picked: announcements sharing its words, files attached to the assignment, materials in its section or the few sections before it (not when it sits in a
     section of assignments), and materials sharing its words. These are guesses; an empty list means no
     match, not that the course has nothing relevant."""
     return api.find_relevant_materials(assignid)
