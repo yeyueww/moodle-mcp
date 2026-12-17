@@ -50,7 +50,9 @@ DISCRETE_POSTS = [
 # The lab final's time is only inside a file on the course page.
 LAB_FINAL_AT = NOW + 5 * DAY
 _lab = datetime.fromtimestamp(LAB_FINAL_AT, local_tz())
-NOTICE_TEXT = f"Lab Final Exam: {_lab:%b}. {_lab.day}, {_lab.year} 10:20 - 12:10, Room TR-313"
+# As the lab's notice puts it: the date in one sentence, the time in another.
+NOTICE_TEXT = (f"The final exam of the lab class is scheduled on {_lab:%B} {_lab.day}. "
+               f"Please check the seating chart. The exam time is 13:20~16:20.")
 
 CALC_REPORT_POST = {"id": 3, "discussion": 3, "subject": "期末報告注意事項", "userfullname": "TA",
                     "message": "<p>期末報告請用 PDF 繳交，並附上參考文獻。</p>", "created": NOW - 25 * DAY}
@@ -104,7 +106,6 @@ CONTENTS = {
                                                           {"label": "到期：", "timestamp": NOW + 2 * DAY}])]},
         {"id": 4, "name": "12月 21日 - 12月 27日", "section": 16, "summary": "", "modules": [
             module(376621, "Final Exam.", "quiz", 3001),
-            module(380300, "Final Exam Notice", "resource", 7006, contents=pdf("final_exam_notice.pdf", NOW - 2 * DAY)),
             # Lists for quizzes: the word, no exam.
             module(380301, "Quiz and Attendance List", "resource", 7007, contents=pdf("attendance.pdf", NOW - DAY)),
             module(380302, "Quiz 3 practice", "resource", 7008, contents=pdf("practice.pdf", NOW - DAY))]},
@@ -129,6 +130,8 @@ CONTENTS[PROG] = [
     {"id": 10, "name": "作業繳交區", "section": 1, "summary": "", "modules": [
         module(390001, "HW1", "assign", 60001), module(390002, "HW2", "assign", 60002),
         module(390003, "HW3 遞迴", "assign", 60003)]},
+    {"id": 12, "name": "考試", "section": 3, "summary": "", "modules": [
+        module(380300, "Final Exam Notice", "resource", 7006, contents=pdf("final_exam_notice.pdf", NOW - 2 * DAY))]},
     {"id": 11, "name": "第六章 指標", "section": 2, "summary": "", "modules": [
         module(390102, "Pointers slides", "resource", 7203, contents=pdf("pointers.pdf", NOW - 30 * DAY))]},
 ]

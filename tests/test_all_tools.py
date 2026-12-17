@@ -64,7 +64,7 @@ def moodle(monkeypatch):
     bodies = {"final_exam_notice.pdf": make_pdf([fake.NOTICE_TEXT])}
     monkeypatch.setattr(files.requests, "post",
                         lambda url, *a, **k: Response(bodies.get(url.rsplit("/", 1)[-1], body)))
-    for section in fake.CONTENTS[fake.CALC]:
+    for section in [s for sections in fake.CONTENTS.values() for s in sections]:
         for item in section["modules"]:
             for content in item.get("contents") or []:
                 content["filesize"] = len(bodies.get(content["filename"], body))
@@ -542,11 +542,11 @@ def test_one_exam_named_three_times_is_one_item_at_its_time():
 def test_an_exam_time_is_read_inside_a_file():
     from datetime import datetime
     from moodle_mcp.timeutil import local_tz
-    data, _ = run("ask_moodle", {"question": "微積分有什麼考試"})
+    data, _ = run("ask_moodle", {"question": "程式設計有什麼考試"})
     notice = next(i["data"] for i in data["relevant_items"] if i["data"]["name"] == "Final Exam Notice")
-    lab = datetime.fromtimestamp(fake.LAB_FINAL_AT, local_tz()).replace(hour=10, minute=20, second=0, microsecond=0)
+    # The date and the time are in different sentences of the notice.
+    lab = datetime.fromtimestamp(fake.LAB_FINAL_AT, local_tz()).replace(hour=13, minute=20, second=0, microsecond=0)
     assert notice["time"] == int(lab.timestamp()) and "final_exam_notice.pdf" in notice["source"]
-    assert any(i["data"]["name"] == "Final Exam." for i in data["relevant_items"])  # another day: not merged
 
 
 def test_attendance_lists_and_quiz_materials_are_not_exams():
@@ -573,3 +573,16 @@ def test_a_date_goes_with_the_nearest_exam_word():
     mentions = {m["kind"]: m["time"] for m in api._exam_mentions(text, fake.NOW)}
     assert api.iso(mentions["final"])[5:16] == "12-24T10:20"
     assert mentions["midterm"] != mentions["final"]
+
+
+LAB = {"id": 1, "fullname": "115.1【資工系】CS1004302 計算機程式設計實習 Lab. of Computer Programming"}
+PROGRAMMING = {"id": 2, "fullname": "115.1【資工系】CS1003302 計算機程式設計 Computer Programming"}
+INTRO = {"id": 3, "fullname": "115.1【資工系】CS1005301 資訊工程導論 Introduction to Computer Science"}
+
+
+@pytest.mark.parametrize("question, ids", [
+    ("Lab 期末考什麼時候", [1]), ("計算機程式設計實習期末", [1]), ("計算機程式設計作業", [2]),
+    ("label 要怎麼印", []), ("資工導論期末報告", [3]),
+])
+def test_courses_named_in_a_question(question, ids):
+    assert [c["id"] for c in api._courses_named(question.lower(), [LAB, PROGRAMMING, INTRO])] == ids
