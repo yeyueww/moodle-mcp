@@ -2,7 +2,8 @@
 
 Upstream moodle-mcp only speaks stdio. This wrapper imports its server object
 and serves it over HTTP so a Claude custom connector can reach it, and adds
-``download_course_file`` backed by a ``/download/{token}`` route.
+``download_course_file`` (backed by ``/download/{token}``) and
+``request_upload_link`` (backed by ``/upload/{token}``).
 
 Environment variables:
   MOODLE_URL        https://<your-moodle>/webservice/rest/server.php   (required)
@@ -11,8 +12,10 @@ Environment variables:
                     "Authorization: Bearer <secret>"                      (required)
   MCP_PUBLIC_HOST        the public hostname, e.g. moodle-mcp.example.com     (required)
   MCP_PORT               local port to listen on (default 8000)
-  MOODLE_MCP_UPLOAD_DIR  directory that local files uploaded by save_assignment_draft
-                         must reside in; unset disables file uploads over HTTP (optional)
+  MOODLE_MCP_UPLOAD_DIR  directory that local ``files`` paths passed to
+                         save_assignment_draft must reside in; unset disables local
+                         path uploads over HTTP (does not affect ``uploads`` from
+                         request_upload_link) (optional)
 
 Run it with ``moodle-mcp-http`` (installed by ``pip install``), ``python -m moodle_mcp.serve_http``
 or ``uvicorn moodle_mcp.serve_http:app``.
@@ -21,12 +24,16 @@ Routes:
   /mcp              Streamable HTTP MCP endpoint (protected by MCP_BEARER_TOKEN)
   /download/{token} Single-use, 5-minute file downloads without the bearer token
                     (for Claude's code sandbox to fetch original file bytes)
+  /upload/{token}   Single-use, 10-minute file uploads (PUT/POST raw body) without
+                    the bearer token (for Claude's code sandbox to send assignment
+                    files before calling save_assignment_draft)
 
 Run behind an HTTPS reverse proxy (Caddy, nginx, Cloudflare Tunnel) on port 443.
-The reverse proxy must forward ``/download/`` as well as ``/mcp`` to this server.
-Note that reverse proxy and server access logs will contain the single-use download
-tokens from ``/download/{token}`` URLs; restrict access to those logs or redact
-the path.
+The reverse proxy must forward ``/download/`` and ``/upload/`` as well as ``/mcp``
+to this server, and allow request bodies up to 25 MiB on ``/upload/``.
+Note that reverse proxy and server access logs will contain the single-use tokens
+from ``/download/{token}`` and ``/upload/{token}`` URLs; restrict access to those
+logs or redact the paths.
 """
 
 import hmac
@@ -37,7 +44,7 @@ import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
-from moodle_mcp import downloads, submissions
+from moodle_mcp import downloads, submissions, uploads
 from moodle_mcp.server import mcp
 
 
@@ -59,9 +66,11 @@ class RequireBearer:
 
 
 def build_app(bearer: str, public_host: str, port: int = 8000):
-    """Build the ASGI app serving MCP over Streamable HTTP and single-use file downloads."""
+    """Build the ASGI app serving MCP over Streamable HTTP and single-use file transfers."""
     submissions.UPLOAD_DIR_REQUIRED = True
-    downloads.register(mcp, base_url=f"https://{public_host}")
+    base_url = f"https://{public_host}"
+    downloads.register(mcp, base_url=base_url)
+    uploads.register(mcp, base_url=base_url)
 
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -77,9 +86,14 @@ def build_app(bearer: str, public_host: str, port: int = 8000):
     protected = RequireBearer(mcp_app, bearer)
 
     async def dispatcher(scope, receive, send):
-        if scope["type"] == "http" and scope.get("path", "").startswith("/download/"):
-            await downloads.download_app(scope, receive, send)
-            return
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if path.startswith("/download/"):
+                await downloads.download_app(scope, receive, send)
+                return
+            if path.startswith("/upload/"):
+                await uploads.upload_app(scope, receive, send)
+                return
         await protected(scope, receive, send)
 
     return dispatcher

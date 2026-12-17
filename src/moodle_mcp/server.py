@@ -224,12 +224,14 @@ def create_implementation_plan(assignid: int) -> api.ImplementationPlan:
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
                                       idempotent_hint=False, open_world_hint=True))
 def save_assignment_draft(assignid: int, files: list[str] | None = None, online_text: str | None = None,
+                          uploads: list[str] | None = None,
                           replace_existing_files: bool = False,
                           allow_immediate_submission: bool = False,
                           online_text_is_html: bool = False) -> submissions.DraftResult:
     """Save files and/or online text as your submission draft for an assignment.
 
-    files are absolute paths on the machine running this server. The files given become the whole
+    files are absolute paths on the machine running this server. Over the HTTP server, pass upload
+    ids from request_upload_link in uploads instead of paths. The files given become the whole
     file submission (any file already there is removed, so replace_existing_files=true is required
     when there are existing files). online_text replaces any previous online text; it is plain text
     (kept as written, code included) unless online_text_is_html=true. This does NOT
@@ -238,8 +240,13 @@ def save_assignment_draft(assignid: int, files: list[str] | None = None, online_
     asked to save these files or text.
     """
     return submissions.save_assignment_draft(
-        assignid, files, online_text, replace_existing_files, allow_immediate_submission,
-        online_text_is_html,
+        assignid,
+        files=files,
+        online_text=online_text,
+        uploads=uploads,
+        replace_existing_files=replace_existing_files,
+        allow_immediate_submission=allow_immediate_submission,
+        online_text_is_html=online_text_is_html,
     )
 
 

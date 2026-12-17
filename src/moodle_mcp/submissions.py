@@ -222,8 +222,11 @@ def _format_warnings(warnings: list[dict]) -> str:
     return "; ".join(parts)
 
 
-def _validate_files(assignment: dict, file_paths: list[str]) -> list[tuple[Path, str]]:
-    """Validate local file paths and assignment file constraints before uploading anything."""
+def _validate_local_files(file_paths: list[str]) -> list[tuple[Path, str, int]]:
+    """Path checks for local `files` only; HTTP `uploads` skip these."""
+    if not file_paths:
+        return []
+
     upload_dir_raw = getenv(UPLOAD_DIR_ENV)
     if UPLOAD_DIR_REQUIRED and not upload_dir_raw:
         raise MoodleAPIError(
@@ -250,19 +253,7 @@ def _validate_files(assignment: dict, file_paths: list[str]) -> list[tuple[Path,
                 "save_assignment_draft",
             )
 
-    max_files = _config_int(assignment, "file", "maxfilesubmissions")
-    if max_files > 0 and len(file_paths) > max_files:
-        raise MoodleAPIError(
-            "too_many_files",
-            f"Too many files ({len(file_paths)}); this assignment allows at most {max_files}.",
-            "save_assignment_draft",
-        )
-
-    max_bytes = _config_int(assignment, "file", "maxsubmissionsizebytes")
-    allowed_exts = _allowed_extensions(_config(assignment, "file", "filetypeslist") or "")
-
-    validated: list[tuple[Path, str]] = []
-    seen_names: set[str] = set()
+    validated: list[tuple[Path, str, int]] = []
     for raw_path in file_paths:
         p = Path(raw_path)
         if not p.is_absolute():
@@ -291,8 +282,31 @@ def _validate_files(assignment: dict, file_paths: list[str]) -> list[tuple[Path,
                 f"File path is outside {UPLOAD_DIR_ENV}: {raw_path}",
                 "save_assignment_draft",
             )
+        size = resolved.stat().st_size
+        validated.append((resolved, p.name, size))
 
-        name = p.name
+    return validated
+
+
+def _validate_assignment_files(
+    assignment: dict,
+    candidates: list[tuple[Path, str, int, bool]],
+) -> list[tuple[Path, str, bool]]:
+    """Assignment-level file checks shared by local `files` and HTTP `uploads`."""
+    max_files = _config_int(assignment, "file", "maxfilesubmissions")
+    if max_files > 0 and len(candidates) > max_files:
+        raise MoodleAPIError(
+            "too_many_files",
+            f"Too many files ({len(candidates)}); this assignment allows at most {max_files}.",
+            "save_assignment_draft",
+        )
+
+    max_bytes = _config_int(assignment, "file", "maxsubmissionsizebytes")
+    allowed_exts = _allowed_extensions(_config(assignment, "file", "filetypeslist") or "")
+
+    validated: list[tuple[Path, str, bool]] = []
+    seen_names: set[str] = set()
+    for resolved, name, size, is_upload in candidates:
         if name in seen_names:
             raise MoodleAPIError(
                 "duplicate_filename",
@@ -301,7 +315,6 @@ def _validate_files(assignment: dict, file_paths: list[str]) -> list[tuple[Path,
             )
         seen_names.add(name)
 
-        size = resolved.stat().st_size
         if max_bytes > 0 and size > max_bytes:
             raise MoodleAPIError(
                 "file_too_large",
@@ -320,7 +333,7 @@ def _validate_files(assignment: dict, file_paths: list[str]) -> list[tuple[Path,
                     "save_assignment_draft",
                 )
 
-        validated.append((resolved, name))
+        validated.append((resolved, name, is_upload))
 
     return validated
 
@@ -349,18 +362,20 @@ def save_assignment_draft(
     assignid: int,
     files: list[str] | None = None,
     online_text: str | None = None,
+    uploads: list[str] | None = None,
     replace_existing_files: bool = False,
     allow_immediate_submission: bool = False,
     online_text_is_html: bool = False,
 ) -> DraftResult:
     """Save files and/or online text as a draft submission (all checks before uploading)."""
     file_paths = list(files) if files else []
-    has_files = bool(file_paths)
+    upload_ids = list(uploads) if uploads else []
+    has_files = bool(file_paths or upload_ids)
     has_text = bool(online_text and online_text.strip())
     if not has_files and not has_text:
         raise MoodleAPIError(
             "nothing_to_save",
-            "Provide at least one file or non-empty online_text to save.",
+            "Provide at least one file, upload id, or non-empty online_text to save.",
             "save_assignment_draft",
         )
 
@@ -407,7 +422,28 @@ def save_assignment_draft(
             "save_assignment_draft",
         )
 
-    validated_files = _validate_files(assignment, file_paths) if has_files else []
+    uploads_mod = None
+    validated_files: list[tuple[Path, str, bool]] = []
+    if has_files:
+        local_candidates = _validate_local_files(file_paths)
+        combined: list[tuple[Path, str, int, bool]] = [
+            (resolved, name, size, False) for resolved, name, size in local_candidates
+        ]
+        if upload_ids:
+            from . import uploads as uploads_mod
+
+            for uf in uploads_mod.take(upload_ids, assignid):
+                try:
+                    actual_size = uf.path.stat().st_size
+                except OSError:
+                    raise MoodleAPIError(
+                        "unknown_upload",
+                        f"Uploaded file '{uf.filename}' is no longer available; "
+                        "call request_upload_link for a new link.",
+                        "save_assignment_draft",
+                    ) from None
+                combined.append((uf.path, uf.filename, actual_size, True))
+        validated_files = _validate_assignment_files(assignment, combined)
 
     if has_text and _config_bool(assignment, "onlinetext", "wordlimitenabled"):
         word_limit = _config_int(assignment, "onlinetext", "wordlimit")
@@ -446,8 +482,18 @@ def save_assignment_draft(
     # All checks passed: upload files to draft area, then save submission.
     draft_itemid = 0
     uploaded_names: list[str] = []
-    for resolved, name in validated_files:
-        record = moodle.upload_draft_file(resolved, name, itemid=draft_itemid)
+    for resolved, name, is_upload in validated_files:
+        try:
+            record = moodle.upload_draft_file(resolved, name, itemid=draft_itemid)
+        except OSError:
+            if is_upload:
+                raise MoodleAPIError(
+                    "unknown_upload",
+                    f"Uploaded file '{name}' is no longer available; "
+                    "call request_upload_link for a new link.",
+                    "save_assignment_draft",
+                ) from None
+            raise
         if draft_itemid == 0:
             draft_itemid = int(record.get("itemid") or 0)
             if not draft_itemid:
@@ -503,6 +549,9 @@ def save_assignment_draft(
                 f"submission afterwards: {', '.join(missing)}. Check the assignment on Moodle.",
                 "save_assignment_draft",
             )
+
+    if upload_ids and uploads_mod is not None:
+        uploads_mod.discard(upload_ids)
 
     new_text = _current_text(new_submission)
     status_str = new_submission.get("status")
