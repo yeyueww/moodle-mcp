@@ -104,7 +104,9 @@ CONTENTS = {
             module(345791, "公告", "forum", 9002),
             module(362945, "syllabusMath202609", "resource", 7101, contents=pdf("syllabus.pdf", NOW - 99 * DAY))]},
         {"id": 8, "name": "11月 23日 - 11月 29日", "section": 12, "summary": "", "modules": [
-            module(377284, "7ppt", "resource", 7102, contents=pdf("Chapter7_m.pdf", NOW - 20 * DAY))]},
+            module(377284, "7ppt", "resource", 7102, contents=pdf("Chapter7_m.pdf", NOW - 20 * DAY)),
+            # The time is only inside the page.
+            module(377900, "期末考注意事項", "page", 7301)]},
         {"id": 6, "name": "09月 28日 - 10月 4日", "section": 4, "summary": "", "modules": [
             module(366020, "小考1個人成績", "assign", 56261)]},
     ],

@@ -441,7 +441,8 @@ def test_this_week_means_this_week_for_exams():
     monday, next_monday = (int(t.timestamp()) for t in week_bounds())
     data, _ = run("ask_moodle", {"question": "這週有什麼考試"})
     assert data["data_sources"] == ["exams"]  # 這週 narrows the time, it asks for no calendar dump
-    inside = [i["data"] for i in data["relevant_items"] if not i["data"].get("after_the_period")]
+    inside = [i["data"] for i in data["relevant_items"]
+              if not i["data"].get("after_the_period") and not i["data"].get("time_unknown")]
     assert all(monday <= e["time"] < next_monday for e in inside)
     assert not any("期中考" in e["name"] for e in inside)  # the midterm was weeks ago
     if not inside:  # then the next exams are named, marked as after the period
@@ -495,3 +496,31 @@ def test_summaries_shorten_long_descriptions():
     for item in answer["relevant_items"]:
         text = item["data"].get("message") or item["data"].get("description") or ""
         assert len(text) <= api.SUMMARY_CHARS + 2
+
+
+def test_short_course_names_are_not_everyday_words():
+    assert "作業" not in api._course_names("115.1【資工系】CS3101 作業系統 Operating Systems")
+    assert "資料" not in api._course_names("115.1【資工系】CS2001 資料結構")
+    assert {"線代", "計概", "資結"} <= {n for f in ("115.1 線性代數", "115.1 計算機概論", "115.1 資料結構")
+                                      for n in api._course_names(f)}
+
+
+def test_exam_dates_in_taiwanese_years_and_no_exam_in_example():
+    [(_, when)] = api._dates_in("期末考 115/12/24 下午2:20", fake.NOW)
+    assert api.iso(when).startswith("2026-12-24T14:20")
+    assert not api._EXAM_WORDS.search("for example, see the examples")
+    assert api._EXAM_WORDS.search("段考") and api._EXAM_WORDS.search("Exam 2")
+
+
+def test_a_page_named_for_an_exam_is_listed_without_inventing_a_time():
+    data, _ = run("ask_moodle", {"question": "離散期末考什麼時候"})
+    page = next(i["data"] for i in data["relevant_items"] if i["data"]["name"] == "期末考注意事項")
+    assert page["time"] == 0 and "open it" in page["source"]
+    # A quiz's solutions are not an exam.
+    data, _ = run("ask_moodle", {"question": "微積分有什麼考試"})
+    assert not any("Solution" in i["data"]["name"] for i in data["relevant_items"])
+
+
+def test_a_moved_exam_takes_its_new_date():
+    text = "期末考原定 12/17 舉行，因故改至 12/24 10:20。"
+    assert api.iso(api._exam_date(text, 0, fake.NOW))[5:16] == "12-24T10:20"

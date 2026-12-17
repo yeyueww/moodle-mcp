@@ -1171,7 +1171,8 @@ def _forum_update_time(module: dict, updates: list[dict], since: int) -> int:
     def changed(d: dict) -> int:
         return max(d.get("timemodified") or 0, d.get("modified") or 0, d.get("created") or 0)
 
-    named = [changed(d) for d in discussions if itemids & {d.get("discussion"), d.get("id")}]
+    # The discussion's id is "discussion" in this answer ("id" is its first post), "id" in some versions.
+    named = [changed(d) for d in discussions if d.get("discussion", d.get("id")) in itemids]
     times = named or [t for t in map(changed, discussions) if t >= since]
     return max(times, default=0)
 
@@ -1569,6 +1570,11 @@ def ask_moodle(question: str) -> MoodleAnswer:
             if later and not inside:
                 items.extend({"type": "exam", "data": {**e, "after_the_period": True}} for e in later)
                 answer.append("The next ones: " + _exam_lines(later) + ".")
+            undated = [e for e in found if not e["time"] and not e["source"].startswith("quiz")][:3]
+            if undated:
+                items.extend({"type": "exam", "data": {**e, "time_unknown": True}} for e in undated)
+                answer.append("No date found for: " + "; ".join(e["name"] for e in undated)
+                              + " (open each to see when).")
             return
         upcoming = sorted((e for e in found if e["time"] >= today), key=lambda e: e["time"])
         undated = [e for e in found if not e["time"]]
@@ -2486,6 +2492,10 @@ _QUESTION_KEYWORDS: dict[str, list[str]] = {
                "教材", "檔案", "資料", "знайти", "пошук"],
 }
 
+_COMMON_WORDS = ({w for words in _QUESTION_KEYWORDS.values() for w in words} | _STOP_BIGRAMS
+                 | {"作業", "資料", "報告", "實驗", "專題", "程式", "計算", "系統", "基礎", "導論", "概論", "應用",
+                    "設計", "管理", "工程", "科學", "研究", "專案", "實務", "通識", "英文", "中文", "體育"})
+
 _QUESTION_FILLER = r"請問|幫我|可以|一下|我的|我們|什麼|甚麼|哪些|哪裡|嗎|呢|的|了|有|是|在|？|\?|。|，|,|！|!"
 
 
@@ -2493,8 +2503,11 @@ def _course_names(fullname: str) -> list[str]:
     """Ways a student might name a course: "115.1【資工系】CS161A001 微積分(上) Calculus (I)" -> 微積分, calculus."""
     name = re.sub(r"【[^】]*】|\[[^\]]*\]|\b[A-Z]{2,}\d[\dA-Z]{3,}\b|^\s*[\d.]+", " ", fullname)
     names = [run for run in re.findall(f"[{_CJK}]{{2,}}", name)]
-    # "離散" for 離散數學, "資工導論" stays itself: the first two characters of a four-or-more character name.
-    names += [run[:2] for run in names if len(run) >= 4]
+    # Short forms of a name of four or more characters: its first two characters (離散 for 離散數學)
+    # and its first character with the first of its last two (線代, 資結, 計概). Not a short form that
+    # is an everyday word in questions: 作業 is not 作業系統, 資料 is not 資料結構.
+    short = [form for run in names if len(run) >= 4 for form in (run[:2], run[0] + run[-2])]
+    names += [form for form in dict.fromkeys(short) if form not in _COMMON_WORDS and form not in names]
     english = re.sub(r"\([^)]*\)|（[^）]*）", " ", re.sub(f"[{_CJK}]+", " ", name))
     english = " ".join(re.findall(r"[A-Za-z][A-Za-z&]+", english)).lower()
     if len(english) >= 4:
@@ -2522,9 +2535,13 @@ def _question_window(question: str) -> tuple[int, int] | None:
 SUMMARY_CHARS = 300
 
 # Words that name an exam (not 期末報告, a report).
-_EXAM_WORDS = re.compile(r"期[中末]考|小考|考試|測驗|exam|midterm|quiz", re.I)
+_EXAM_WORDS = re.compile(r"期[中末]考|[段小會]考|考試|測驗|\bexam(?:s|ination)?\b|\bmidterms?\b|\bquiz(?:zes)?\b", re.I)
 
-_FULL_DATE = re.compile(r"(20\d{2})\s*[/\-.年]\s*(\d{1,2})\s*[/\-.月]\s*(\d{1,2})\s*日?")
+# Named for an exam but about something after it: solutions, answers, scores.
+_AFTER_EXAM = re.compile(r"解答|答案|詳解|檢討|成績|分數|solution|answer|\bkey\b|score|grade", re.I)
+
+# 2026/12/24, 2026年12月24日, and the Republic of China years used in Taiwan: 115/12/24, 115年12月24日.
+_FULL_DATE = re.compile(r"(?<!\d)(20\d{2}|1[01]\d)\s*[/\-.年]\s*(\d{1,2})\s*[/\-.月]\s*(\d{1,2})(?!\d)\s*日?")
 _SHORT_DATE = re.compile(r"(?<![\d/.])(\d{1,2})\s*(?:/|月)\s*(\d{1,2})(?:\s*日|(?![\d/]))")
 _CLOCK = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})")
 
@@ -2570,7 +2587,8 @@ def _dates_in(text: str, reference: int) -> list[tuple[int, int]]:
 
     for match in _FULL_DATE.finditer(text):
         taken.append(match.span())
-        add(match.start(), match.end(), int(match[1]), int(match[2]), int(match[3]))
+        year = int(match[1])
+        add(match.start(), match.end(), year + 1911 if year < 1000 else year, int(match[2]), int(match[3]))
     for match in _SHORT_DATE.finditer(text):
         if any(a <= match.start() < b for a, b in taken):
             continue
@@ -2589,10 +2607,19 @@ def _dates_in(text: str, reference: int) -> list[tuple[int, int]]:
 
 
 def _exam_date(text: str, position: int, reference: int) -> int:
-    """The date written nearest an exam word, looking a little before it and further after it."""
-    near = [(abs(p - position) if p >= position else 2 * (position - p), t)
-            for p, t in _dates_in(text, reference) if position - 60 <= p <= position + 150]
+    """The date written nearest an exam word, looking a little before it and further after it.
+
+    A date just after 改至 / 延至 / 調整為 / "moved to" wins: "原定 12/17 改至 12/24" means 12/24."""
+    dates = [(p, t) for p, t in _dates_in(text, reference) if position - 60 <= p <= position + 150]
+    moved = [t for p, t in dates if _MOVED_TO.search(text[max(0, p - 12):p])]
+    if moved:
+        return moved[-1]
+    near = [(abs(p - position) if p >= position else 2 * (position - p), t) for p, t in dates]
     return min(near)[1] if near else 0
+
+
+_MOVED_TO = re.compile(r"改[至到為成在]|延[至到後]|順延[至到]?|調整[至到為成]|更改[為至]|moved to|postponed to|"
+                       r"rescheduled (?:to|for)", re.I)
 
 
 def _exam_lines(exams: list[dict], limit: int = 3) -> str:
@@ -2630,6 +2657,28 @@ def _exams(courses: list[Course], named: list[Course] | None = None) -> list[dic
                            opens=iso(quiz.get("timeopen")), closes=iso(quiz.get("timeclose")),
                            time_limit_minutes=(quiz.get("timelimit") or 0) // 60 or None,
                            courseid=quiz.get("course"), moduleid=quiz.get("coursemodule")))
+
+    # Pages, files and labels named for an exam ("Lab 期末考公告"): the date is often only inside,
+    # so it is read from the name and description when written there, else left unknown.
+    quiz_modules = {e.get("moduleid") for e in exams}
+    for course in courses:
+        try:
+            sections = _raw_contents(course["id"])
+        except MoodleAPIError as e:
+            logger.warning(f"Could not read course {course['id']} for exams: {e}")
+            continue
+        for module in _modules(sections).values():
+            name = _name(module.get("name"))
+            if module["id"] in quiz_modules or module.get("modname") in ("assign", "quiz") \
+                    or module.get("uservisible") is False or not _EXAM_WORDS.search(name) \
+                    or _AFTER_EXAM.search(name):
+                continue
+            description = html_to_text(module.get("description")) or ""
+            dates = _dates_in(f"{name}\n{description}", module.get("added") or now_ts())
+            exams.append(_exam(name, course["fullname"], dates[0][1] if dates else 0,
+                               f"a date in the {module.get('modname')}'s name or description" if dates
+                               else f"{module.get('modname')} on the course page (open it for the time)",
+                               description, module.get("url"), courseid=course["id"], moduleid=module["id"]))
 
     try:
         events = get_upcoming_events()
