@@ -205,8 +205,9 @@ def extract_assignment_requirements(assignid: int) -> api.AssignmentRequirements
 @mcp.tool()
 def find_relevant_materials(assignid: int) -> api.RelevantMaterials:
     """The assignment's own description and page, then course materials that may go with it, each with the
-    reason it was picked: announcements sharing its words, files attached to the assignment, materials in its section or the few sections before it (not when it sits in a
-    section of assignments), and materials sharing its words. These are guesses; an empty list means no
+    reason it was picked: announcements sharing its words, files attached to the assignment, materials in
+    its section or the few sections before it (not when it sits in a section of assignments), and
+    materials sharing its words. These are guesses; an empty list means no
     match, not that the course has nothing relevant."""
     return api.find_relevant_materials(assignid)
 
