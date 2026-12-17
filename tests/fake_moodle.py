@@ -43,9 +43,15 @@ MIDTERM_AT = NOW - 50 * DAY
 DISCRETE_POSTS = [
     {"id": 11, "discussion": 11, "subject": "期末考時間與範圍", "userfullname": "Prof",
      "message": f"<p>期末考時間：{month_day(FINAL_AT)}（第16週）10:20，範圍第六到八章。</p>"
+                f"<p>{month_day(FINAL_AT - DAY)} 停課溫書，{month_day(FINAL_AT)} 期末考請準時到場。</p>"
                 f"<p>期中考（{month_day(MIDTERM_AT)}）成績已公布。</p>",
      "created": NOW - 3 * DAY, "timemodified": NOW - 1 * DAY},
 ]
+# The lab final's time is only inside a file on the course page.
+LAB_FINAL_AT = NOW + 5 * DAY
+_lab = datetime.fromtimestamp(LAB_FINAL_AT, local_tz())
+NOTICE_TEXT = f"Lab Final Exam: {_lab:%b}. {_lab.day}, {_lab.year} 10:20 - 12:10, Room TR-313"
+
 CALC_REPORT_POST = {"id": 3, "discussion": 3, "subject": "期末報告注意事項", "userfullname": "TA",
                     "message": "<p>期末報告請用 PDF 繳交，並附上參考文獻。</p>", "created": NOW - 25 * DAY}
 
@@ -97,7 +103,11 @@ CONTENTS = {
             module(376620, "HW5", "assign", 58253, done=False, dates=[{"label": "開始：", "timestamp": NOW - 10 * DAY},
                                                           {"label": "到期：", "timestamp": NOW + 2 * DAY}])]},
         {"id": 4, "name": "12月 21日 - 12月 27日", "section": 16, "summary": "", "modules": [
-            module(376621, "Final Exam.", "quiz", 3001)]},
+            module(376621, "Final Exam.", "quiz", 3001),
+            module(380300, "Final Exam Notice", "resource", 7006, contents=pdf("final_exam_notice.pdf", NOW - 2 * DAY)),
+            # Lists for quizzes: the word, no exam.
+            module(380301, "Quiz and Attendance List", "resource", 7007, contents=pdf("attendance.pdf", NOW - DAY)),
+            module(380302, "Quiz 3 practice", "resource", 7008, contents=pdf("practice.pdf", NOW - DAY))]},
     ],
     DISCRETE: [
         {"id": 5, "name": "一般", "section": 0, "summary": "", "modules": [
@@ -240,10 +250,7 @@ def respond(function, params=None):
                            {"id": 2, "name": "期末報告 is due", "url": "https://m/mod/assign/view.php?id=378728",
                             "formattedtime": "", "description": REPORT_HTML, "popupname": "微積分: 期末報告 is due",
                             "timestart": NOW + 13 * DAY, "course": {"id": CALC}},
-                           {"id": 3, "name": "Lab 期末考", "url": "https://m/calendar/view.php?view=day",
-                            "formattedtime": "", "description": "<p>Lab 期末考，請帶學生證</p>",
-                            "popupname": "微積分: Lab 期末考", "timestart": NOW + 5 * DAY,
-                            "course": {"id": CALC}}]}
+                           ]}
     if name == "gradereport_overview_get_course_grades":
         return {"grades": [{"courseid": CALC, "grade": "38.25", "rawgrade": "38.25", "rank": None},
                            {"courseid": DISCRETE, "grade": "-", "rawgrade": None, "rank": None}]}

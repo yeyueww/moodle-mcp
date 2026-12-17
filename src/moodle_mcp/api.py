@@ -1553,11 +1553,10 @@ def ask_moodle(question: str) -> MoodleAnswer:
 
     def exams():
         found = _exams(courses, named)
-        words = [w for group in (("期中", "midterm"), ("期末", "final"), ("小考", "quiz"))
-                 if any(w in q for w in group) for w in group]
-        if words:
-            found = [e for e in found if any(w in (e.get("exam_word") or f"{e['name']} {e['description'] or ''}").lower()
-                                             for w in words)] or found
+        # 期末考 asks for finals only, 小考 for quizzes; "考試" for any.
+        kinds = {kind for kind, pattern in _EXAM_KINDS if pattern.search(q)}
+        if kinds:
+            found = [e for e in found if e["kind"] in kinds] or found
         today = int(day_bounds()[0].timestamp())
         if window:
             inside = [e for e in found if in_window(e["time"])]
@@ -1570,7 +1569,8 @@ def ask_moodle(question: str) -> MoodleAnswer:
             if later and not inside:
                 items.extend({"type": "exam", "data": {**e, "after_the_period": True}} for e in later)
                 answer.append("The next ones: " + _exam_lines(later) + ".")
-            undated = [e for e in found if not e["time"] and not e["source"].startswith("quiz")][:3]
+            # Pages and files whose time is only inside: worth opening. Not posts that name no date.
+            undated = [e for e in found if not e["time"] and "open it" in e["source"]][:3]
             if undated:
                 items.extend({"type": "exam", "data": {**e, "time_unknown": True}} for e in undated)
                 answer.append("No date found for: " + "; ".join(e["name"] for e in undated)
@@ -2537,11 +2537,28 @@ SUMMARY_CHARS = 300
 # Words that name an exam (not 期末報告, a report).
 _EXAM_WORDS = re.compile(r"期[中末]考|[段小會]考|考試|測驗|\bexam(?:s|ination)?\b|\bmidterms?\b|\bquiz(?:zes)?\b", re.I)
 
-# Named for an exam but about something after it: solutions, answers, scores.
-_AFTER_EXAM = re.compile(r"解答|答案|詳解|檢討|成績|分數|solution|answer|\bkey\b|score|grade", re.I)
+# Named for an exam but not one: solutions, answers and scores after it, attendance lists ("Quiz and
+# Attendance List"), which carry the word but no time.
+_NOT_AN_EXAM = re.compile(r"解答|答案|詳解|檢討|成績|分數|點名|出席|簽到|solution|answer|\bkey\b|score|grade|"
+                          r"attendance|roll ?call|sign-?in|roster", re.I)
+
+# Which exam a word is about, so that one exam named three times in a post is one item.
+_EXAM_KINDS = [("final", re.compile(r"期末|final", re.I)), ("midterm", re.compile(r"期中|midterm", re.I)),
+               ("quiz", re.compile(r"小考|測驗|quiz", re.I))]
+
+# A date in the same clause as these is another day: "12/23 停課溫書", "成績 1/5 公布".
+_NOT_EXAM_DAY = re.compile(r"停課|溫書|放假|補課|補假|成績|公布|公佈|截止|繳交|報告|作業|review|grades?|deadline|"
+                           r"\bdue\b|no class", re.I)
+_CLAUSE_END = "，。；;！？!?\n、"
+MAX_EXAM_FILES = 4
 
 # 2026/12/24, 2026年12月24日, and the Republic of China years used in Taiwan: 115/12/24, 115年12月24日.
 _FULL_DATE = re.compile(r"(?<!\d)(20\d{2}|1[01]\d)\s*[/\-.年]\s*(\d{1,2})\s*[/\-.月]\s*(\d{1,2})(?!\d)\s*日?")
+_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+# Dec. 22, 2026 / December 22 / 22 Dec 2026
+_MONTH_DATE = re.compile(r"\b(?:(?P<m1>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*(?P<d1>\d{1,2})"
+                         r"(?:st|nd|rd|th)?|(?P<d2>\d{1,2})(?:st|nd|rd|th)?\s+(?P<m2>jan|feb|mar|apr|may|jun|jul|"
+                         r"aug|sep|oct|nov|dec)[a-z]*\.?)(?!\d)(?:,?\s*(?P<y>20\d{2}))?", re.I)
 _SHORT_DATE = re.compile(r"(?<![\d/.])(\d{1,2})\s*(?:/|月)\s*(\d{1,2})(?:\s*日|(?![\d/]))")
 _CLOCK = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})")
 
@@ -2589,6 +2606,22 @@ def _dates_in(text: str, reference: int) -> list[tuple[int, int]]:
         taken.append(match.span())
         year = int(match[1])
         add(match.start(), match.end(), year + 1911 if year < 1000 else year, int(match[2]), int(match[3]))
+    def nearest_year(month: int, day: int) -> int | None:
+        years = []
+        for year in (ref.year - 1, ref.year, ref.year + 1):
+            try:
+                years.append((abs((datetime(year, month, day, tzinfo=local_tz()) - ref).days), year))
+            except ValueError:
+                pass
+        return min(years)[1] if years else None
+
+    for match in _MONTH_DATE.finditer(text):
+        taken.append(match.span())
+        month = _MONTHS.index((match["m1"] or match["m2"]).lower()[:3]) + 1
+        day = int(match["d1"] or match["d2"])
+        year = int(match["y"]) if match["y"] else nearest_year(month, day)
+        if year:
+            add(match.start(), match.end(), year, month, day)
     for match in _SHORT_DATE.finditer(text):
         if any(a <= match.start() < b for a, b in taken):
             continue
@@ -2606,16 +2639,74 @@ def _dates_in(text: str, reference: int) -> list[tuple[int, int]]:
     return sorted(found)
 
 
-def _exam_date(text: str, position: int, reference: int) -> int:
-    """The date written nearest an exam word, looking a little before it and further after it.
+def _timed(timestamp: int) -> bool:
+    """Whether a time of day was written: a date alone becomes local midnight."""
+    moment = datetime.fromtimestamp(timestamp, local_tz())
+    return bool(moment.hour or moment.minute)
 
-    A date just after 改至 / 延至 / 調整為 / "moved to" wins: "原定 12/17 改至 12/24" means 12/24."""
-    dates = [(p, t) for p, t in _dates_in(text, reference) if position - 60 <= p <= position + 150]
-    moved = [t for p, t in dates if _MOVED_TO.search(text[max(0, p - 12):p])]
-    if moved:
-        return moved[-1]
-    near = [(abs(p - position) if p >= position else 2 * (position - p), t) for p, t in dates]
-    return min(near)[1] if near else 0
+
+def _clause(text: str, position: int) -> str:
+    start = max((text.rfind(c, 0, position) for c in _CLAUSE_END), default=-1) + 1
+    ends = [i for i in (text.find(c, position) for c in _CLAUSE_END) if i >= 0]
+    return text[start:min(ends) if ends else len(text)]
+
+
+def _exam_kind(text: str) -> str:
+    return next((kind for kind, pattern in _EXAM_KINDS if pattern.search(text)), "exam")
+
+
+def _date_candidates(text: str, position: int, dates: list[tuple[int, int]]) -> list[tuple[bool, bool, int, int]]:
+    """Dates near an exam word, best first: one after 改至 / 延至 / "moved to" ("原定 12/17 改至 12/24"
+    means 12/24), then one with a time of day, then the nearest (looking further after the word than
+    before it). A date in a clause about another day ("12/23 停課溫書") is not the exam's."""
+    found = []
+    for p, t in dates:
+        if not position - 60 <= p <= position + 150 or _NOT_EXAM_DAY.search(_clause(text, p)):
+            continue
+        moved = bool(_MOVED_TO.search(text[max(0, p - 12):p]))
+        distance = p - position if p >= position else 2 * (position - p)
+        found.append((not moved, not _timed(t), distance, t))
+    return sorted(found)
+
+
+def _exam_date(text: str, position: int, reference: int) -> int:
+    """The exam's date for an exam word at a position, 0 if none is written near it."""
+    found = _date_candidates(text, position, _dates_in(text, reference))
+    return found[0][3] if found else 0
+
+
+def _exam_mentions(text: str, reference: int) -> list[dict]:
+    """The exams a text names, one per exam: {"kind", "word", "time", "position"}.
+
+    An exam named several times ("期末考 12/24 10:20 … 12/24 期末考請準時") is one mention, at its
+    best date. A midterm or final has one date; quizzes keep one per day ("小考一 10/1, 小考二 11/5")."""
+    dates = _dates_in(text, reference)
+    words = [(match, _exam_kind(text[max(0, match.start() - 8):match.end()])) for match in _EXAM_WORDS.finditer(text)]
+
+    def distance(p: int, position: int) -> int:
+        return p - position if p >= position else 2 * (position - p)
+
+    # A date goes with the nearest exam word: in "期末考 12/24 10:20 … 期中考（10/29）", 12/24 is
+    # not the midterm's however near it is.
+    owner = {p: min(words, key=lambda w: distance(p, w[0].start()))[1] for p, _ in dates} if words else {}
+    by_kind: dict[str, list[tuple[re.Match, list]]] = defaultdict(list)
+    for match, kind in words:
+        own = [(p, t) for p, t in dates if owner.get(p) == kind]
+        by_kind[kind].append((match, _date_candidates(text, match.start(), own)))
+
+    mentions = []
+    for kind, found in by_kind.items():
+        candidates = sorted((c, m) for m, cs in found for c in cs)
+        if not candidates:
+            first = found[0][0]
+            mentions.append({"kind": kind, "word": first[0], "time": 0, "position": first.start()})
+            continue
+        days: dict[str, tuple] = {}
+        for candidate, match in candidates:
+            days.setdefault(iso(candidate[3])[:10], (candidate, match))
+        chosen = [candidates[0]] if kind in ("final", "midterm") else list(days.values())
+        mentions += [{"kind": kind, "word": m[0], "time": c[3], "position": m.start()} for c, m in chosen]
+    return mentions
 
 
 _MOVED_TO = re.compile(r"改[至到為成在]|延[至到後]|順延[至到]?|調整[至到為成]|更改[為至]|moved to|postponed to|"
@@ -2634,11 +2725,13 @@ def _exam(name: str, course: str, when: int, source: str, description: str | Non
 
 
 def _exams(courses: list[Course], named: list[Course] | None = None) -> list[dict]:
-    """Exams in the given courses, each with a time where one can be found, from three places:
-    quizzes, calendar events named as exams, and announcements that mention an exam with a date.
+    """Exams in the given courses, each with a time where one can be found, from four places:
+    quizzes, pages and files named for an exam (read inside when the time is not in the name),
+    calendar events named as exams, and announcements that mention an exam with a date.
 
     "time" is 0 when none is given. Times from text are read from the date nearest the word
-    for an exam, so the source says where each came from."""
+    for an exam, so the source says where each came from. The same exam found in several places
+    (or named three times in one post) is one item, with a time of day where any has one."""
     if not courses:
         return []
     names = {c["id"]: c["fullname"] for c in courses}
@@ -2647,20 +2740,23 @@ def _exams(courses: list[Course], named: list[Course] | None = None) -> list[dic
     data = get_moodle_api_data(APIFunction.mod_quiz_get_quizzes_by_courses,
                                params=format_moodle_array_params("courseids", list(names)))
     for quiz in data.get("quizzes") or []:
+        name = _text(quiz.get("name"), plain=True) or ""
+        if _NOT_AN_EXAM.search(name):
+            continue
         intro = html_to_text(quiz.get("intro")) or ""
         dates = _dates_in(intro, now_ts())
         when = quiz.get("timeopen") or quiz.get("timeclose") or (dates[0][1] if dates else 0)
         source = "quiz settings" if quiz.get("timeopen") or quiz.get("timeclose") else \
             "a date in the quiz description" if when else "quiz (no time set)"
-        exams.append(_exam(_text(quiz.get("name"), plain=True) or "", names.get(quiz.get("course"), ""), when,
-                           source, short_description(quiz.get("intro")), None,
+        exams.append(_exam(name, names.get(quiz.get("course"), ""), when,
+                           source, short_description(quiz.get("intro")), None, kind=_exam_kind(f"{name} {intro}"),
                            opens=iso(quiz.get("timeopen")), closes=iso(quiz.get("timeclose")),
                            time_limit_minutes=(quiz.get("timelimit") or 0) // 60 or None,
                            courseid=quiz.get("course"), moduleid=quiz.get("coursemodule")))
 
-    # Pages, files and labels named for an exam ("Lab 期末考公告"): the date is often only inside,
-    # so it is read from the name and description when written there, else left unknown.
+    # Pages, files and labels named for an exam ("Final Exam Notice"): the time is often only inside.
     quiz_modules = {e.get("moduleid") for e in exams}
+    files_read = 0
     for course in courses:
         try:
             sections = _raw_contents(course["id"])
@@ -2671,14 +2767,22 @@ def _exams(courses: list[Course], named: list[Course] | None = None) -> list[dic
             name = _name(module.get("name"))
             if module["id"] in quiz_modules or module.get("modname") in ("assign", "quiz") \
                     or module.get("uservisible") is False or not _EXAM_WORDS.search(name) \
-                    or _AFTER_EXAM.search(name):
+                    or _NOT_AN_EXAM.search(name):
                 continue
+            kind = _exam_kind(name)
             description = html_to_text(module.get("description")) or ""
-            dates = _dates_in(f"{name}\n{description}", module.get("added") or now_ts())
-            exams.append(_exam(name, course["fullname"], dates[0][1] if dates else 0,
-                               f"a date in the {module.get('modname')}'s name or description" if dates
-                               else f"{module.get('modname')} on the course page (open it for the time)",
-                               description, module.get("url"), courseid=course["id"], moduleid=module["id"]))
+            posted = max((c.get("timemodified") or 0 for c in module.get("contents") or []), default=0) or now_ts()
+            when, source = _best_mention(f"{name}\n{description}", posted, kind), \
+                f"a date in the {module.get('modname')}'s name or description"
+            if not when and module.get("modname") == "resource" and files_read < MAX_EXAM_FILES:
+                files_read += 1
+                when, source = _date_in_file(course["id"], module, posted, kind)
+            if not when:
+                if kind == "quiz":  # quiz materials and lists carry the word, not a time
+                    continue
+                source = f"{module.get('modname')} on the course page (open it for the time)"
+            exams.append(_exam(name, course["fullname"], when, source, description, module.get("url"),
+                               kind=kind, courseid=course["id"], moduleid=module["id"]))
 
     try:
         events = get_upcoming_events()
@@ -2686,13 +2790,12 @@ def _exams(courses: list[Course], named: list[Course] | None = None) -> list[dic
         logger.warning(f"Could not read the calendar for exams: {e}")
         events = []
     for event in events:
-        if not _EXAM_WORDS.search(event["name"]) or (named and not _event_in_courses(event, named)):
+        if not _EXAM_WORDS.search(event["name"]) or _NOT_AN_EXAM.search(event["name"]) \
+                or (named and not _event_in_courses(event, named)):
             continue
         course = next((c["fullname"] for c in courses if _event_in_courses(event, [c])), "")
-        if any(e["name"] == event["name"] and e["time"] == event["timestart"] for e in exams):
-            continue
         exams.append(_exam(event["name"], course, event["timestart"], "calendar", event["description"],
-                           event["url"] or None))
+                           event["url"] or None, kind=_exam_kind(event["name"])))
 
     try:
         announcements = ([a for c in named for a in get_course_announcements(c["id"])] if named
@@ -2702,17 +2805,63 @@ def _exams(courses: list[Course], named: list[Course] | None = None) -> list[dic
         announcements = []
     for post in announcements:
         text = f"{post['subject']}\n{post['message']}"
-        times: dict[int, tuple[int, str]] = {}  # time -> where the exam word is, and the word
-        for match in _EXAM_WORDS.finditer(text):
-            when = _exam_date(text, match.start(), post["date"])
-            times.setdefault(when, (match.start(), match[0]))
-        if len(times) > 1:
-            times.pop(0, None)
-        for when, (position, word) in times.items():
-            snippet = _snippet(text, position, before=40, after=160)
-            # One post can name several exams ("期末考 12/24 … 期中考成績"): each is its own item.
-            exams.append(_exam(f"{word}（{post['subject']}）", post["course"], when,
-                               f"announcement of {iso(post['date'])[:10] if post['date'] else 'unknown date'}"
-                               + ("" if when else " (no date found near the exam)"),
-                               snippet, None, announcement_id=post["id"], exam_word=word))
-    return exams
+        posted = f"announcement of {iso(post['date'])[:10] if post['date'] else 'unknown date'}"
+        for mention in _exam_mentions(text, post["date"]):
+            exams.append(_exam(f"{mention['word']}（{post['subject']}）", post["course"], mention["time"],
+                               posted + ("" if mention["time"] else " (no date found near the exam)"),
+                               _snippet(text, mention["position"], before=40, after=160), None,
+                               kind=mention["kind"], announcement_id=post["id"], exam_word=mention["word"]))
+    return _merge_exams(exams)
+
+
+def _best_mention(text: str, reference: int, kind: str) -> int:
+    """The time of the exam a text is about: of its kind if it names several (a final exam notice
+    that also mentions the midterm)."""
+    mentions = [m for m in _exam_mentions(text, reference) if m["time"]]
+    same = [m for m in mentions if m["kind"] == kind] or mentions
+    return same[0]["time"] if same else 0
+
+
+def _date_in_file(courseid: int, module: dict, reference: int, kind: str) -> tuple[int, str]:
+    """The exam's time written in the first pages of a course file, with the source to name."""
+    try:
+        parts = files.read_course_file(courseid, module["id"], pages="1-3", max_chars=6000)
+    except Exception as e:
+        logger.warning(f"Could not read file of module {module['id']} for an exam time: {e}")
+        return 0, ""
+    text = "\n".join(p for p in parts if isinstance(p, str))
+    # Leave out the header read_course_file puts first: its section name is often a date range.
+    text = text.split("\n\n", 1)[1] if "\n\n" in text else ""
+    # A notice need not repeat the word ("期末考須知": "時間：12/22 10:20"), so its name counts as one.
+    # Not for quizzes: practice sheets and lists named "Quiz" are full of other dates.
+    if kind != "quiz":
+        text = f"{_name(module.get('name'))}\n{text}"
+    filename = next((c.get("filename") for c in module.get("contents") or [] if c.get("filename")), "the file")
+    when = _best_mention(text, reference, kind)
+    return when, f"a date written in {filename}"
+
+
+# Which of two items for one exam to keep: the one with a time of day, then by where it came from.
+_SOURCE_RANK = ["quiz settings", "calendar", "a date written in", "a date in the", "announcement"]
+
+
+def _merge_exams(exams: list[dict]) -> list[dict]:
+    """One item per exam: items of the same course and kind on the same day are one exam, and so is a
+    final or midterm without a date when the same course has one with a date. The kept item lists the
+    others' sources in "also_from"."""
+    def rank(e: dict) -> tuple:
+        place = next((i for i, prefix in enumerate(_SOURCE_RANK) if e["source"].startswith(prefix)), len(_SOURCE_RANK))
+        return (not e["time"], not (e["time"] and _timed(e["time"])), place)
+
+    kept: dict[tuple, dict] = {}
+    for exam in sorted(exams, key=rank):
+        day = iso(exam["time"])[:10] if exam["time"] else None
+        key = (exam["course"], exam["kind"], day)
+        if day is None and exam["kind"] in ("final", "midterm"):
+            dated = next((k for k in kept if k[:2] == key[:2] and k[2]), None)
+            key = dated or key
+        if key in kept:
+            kept[key].setdefault("also_from", []).append(exam["source"])
+        else:
+            kept[key] = exam
+    return list(kept.values())

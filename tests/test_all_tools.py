@@ -61,11 +61,13 @@ def moodle(monkeypatch):
     monkeypatch.setattr(files, "MOODLE_URL", "https://m/webservice/rest/server.php")
     from test_files import make_pdf
     body = make_pdf(["Slides for 2026-12-07"])
-    monkeypatch.setattr(files.requests, "post", lambda *a, **k: Response(body))
+    bodies = {"final_exam_notice.pdf": make_pdf([fake.NOTICE_TEXT])}
+    monkeypatch.setattr(files.requests, "post",
+                        lambda url, *a, **k: Response(bodies.get(url.rsplit("/", 1)[-1], body)))
     for section in fake.CONTENTS[fake.CALC]:
         for item in section["modules"]:
             for content in item.get("contents") or []:
-                content["filesize"] = len(body)
+                content["filesize"] = len(bodies.get(content["filename"], body))
     for assign in fake.ASSIGNMENTS[fake.CALC]:
         for attachment in assign.get("introattachments") or []:
             attachment["filesize"] = len(body)
@@ -514,8 +516,10 @@ def test_exam_dates_in_taiwanese_years_and_no_exam_in_example():
 
 def test_a_page_named_for_an_exam_is_listed_without_inventing_a_time():
     data, _ = run("ask_moodle", {"question": "離散期末考什麼時候"})
-    page = next(i["data"] for i in data["relevant_items"] if i["data"]["name"] == "期末考注意事項")
-    assert page["time"] == 0 and "open it" in page["source"]
+    # The page names no time, and the announcement gives the final's: one exam, the page a source of it.
+    final = next(i["data"] for i in data["relevant_items"] if i["data"]["kind"] == "final")
+    assert any("open it" in s for s in final["also_from"])
+    assert not any(i["data"]["name"] == "期末考注意事項" for i in data["relevant_items"])
     # A quiz's solutions are not an exam.
     data, _ = run("ask_moodle", {"question": "微積分有什麼考試"})
     assert not any("Solution" in i["data"]["name"] for i in data["relevant_items"])
@@ -524,3 +528,48 @@ def test_a_page_named_for_an_exam_is_listed_without_inventing_a_time():
 def test_a_moved_exam_takes_its_new_date():
     text = "期末考原定 12/17 舉行，因故改至 12/24 10:20。"
     assert api.iso(api._exam_date(text, 0, fake.NOW))[5:16] == "12-24T10:20"
+
+
+def test_one_exam_named_three_times_is_one_item_at_its_time():
+    from datetime import datetime
+    from moodle_mcp.timeutil import local_tz
+    data, _ = run("ask_moodle", {"question": "離散期末考什麼時候"})
+    finals = [i["data"] for i in data["relevant_items"] if i["data"]["kind"] == "final"]
+    final = datetime.fromtimestamp(fake.FINAL_AT, local_tz()).replace(hour=10, minute=20, second=0, microsecond=0)
+    assert [e["time"] for e in finals] == [int(final.timestamp())]  # not 停課溫書's day, not midnight
+
+
+def test_an_exam_time_is_read_inside_a_file():
+    from datetime import datetime
+    from moodle_mcp.timeutil import local_tz
+    data, _ = run("ask_moodle", {"question": "微積分有什麼考試"})
+    notice = next(i["data"] for i in data["relevant_items"] if i["data"]["name"] == "Final Exam Notice")
+    lab = datetime.fromtimestamp(fake.LAB_FINAL_AT, local_tz()).replace(hour=10, minute=20, second=0, microsecond=0)
+    assert notice["time"] == int(lab.timestamp()) and "final_exam_notice.pdf" in notice["source"]
+    assert any(i["data"]["name"] == "Final Exam." for i in data["relevant_items"])  # another day: not merged
+
+
+def test_attendance_lists_and_quiz_materials_are_not_exams():
+    data, _ = run("ask_moodle", {"question": "微積分有什麼考試"})
+    names = [i["data"]["name"] for i in data["relevant_items"]]
+    assert "Quiz and Attendance List" not in names and "Quiz 3 practice" not in names
+
+
+def test_english_month_dates():
+    [(_, when)] = api._dates_in("Lab Final Exam: Dec. 22, 2026 10:20 - 12:10", fake.NOW)
+    assert api.iso(when).startswith("2026-12-22T10:20")
+    [(_, when)] = api._dates_in("final on 22 December", int(datetime_of(2026, 12, 1)))
+    assert api.iso(when).startswith("2026-12-22")
+
+
+def datetime_of(year, month, day):
+    from datetime import datetime
+    from moodle_mcp.timeutil import local_tz
+    return datetime(year, month, day, tzinfo=local_tz()).timestamp()
+
+
+def test_a_date_goes_with_the_nearest_exam_word():
+    text = "期末考時間：12/24 10:20。期中考（10/29）成績已公布。"
+    mentions = {m["kind"]: m["time"] for m in api._exam_mentions(text, fake.NOW)}
+    assert api.iso(mentions["final"])[5:16] == "12-24T10:20"
+    assert mentions["midterm"] != mentions["final"]
