@@ -2,6 +2,7 @@ from collections.abc import Callable
 import copy
 from enum import Enum
 import hashlib
+import io
 import json
 import re
 from pathlib import Path
@@ -84,8 +85,12 @@ class APIFunction(Enum):
     core_webservice_get_site_info = "core_webservice_get_site_info"
     core_enrol_get_users_courses = "core_enrol_get_users_courses"
     core_course_get_contents = "core_course_get_contents"
+    core_files_get_unused_draft_itemid = "core_files_get_unused_draft_itemid"
     mod_assign_get_assignments = "mod_assign_get_assignments"
     mod_assign_get_submission_status = "mod_assign_get_submission_status"
+    mod_assign_save_submission = "mod_assign_save_submission"
+    mod_assign_submit_for_grading = "mod_assign_submit_for_grading"
+    mod_assign_remove_submission = "mod_assign_remove_submission"
     gradereport_overview_get_course_grades = (
         "gradereport_overview_get_course_grades"
     )
@@ -337,3 +342,155 @@ def _call(function: APIFunction, params: dict | None, token: str, timeout: float
         raise MoodleAPIError(error_code, error_msg, function.value)
 
     return data
+
+
+def _upload_url() -> str:
+    if not MOODLE_URL:
+        raise MoodleAPIError("config_error", "MOODLE_URL is not set", "webservice/upload.php")
+    site = MOODLE_URL.split("/webservice/")[0].rstrip("/")
+    return f"{site}/webservice/upload.php"
+
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _validate_filepath(filepath: str) -> str:
+    """Ensure a Moodle draft area filepath starts and ends with '/', with no '..' or control chars."""
+    if (
+        not isinstance(filepath, str)
+        or not filepath.startswith("/")
+        or not filepath.endswith("/")
+        or ".." in filepath.split("/")
+        or _CONTROL_CHARS_RE.search(filepath) is not None
+    ):
+        raise MoodleAPIError(
+            "invalid_filepath",
+            f"Invalid draft filepath {filepath!r}: must start and end with '/', "
+            "contain no '..' component, and contain no control characters.",
+            "webservice/upload.php",
+        )
+    return filepath
+
+
+def _upload_once(
+    path: Path | None,
+    filename: str,
+    itemid: int,
+    token: str,
+    timeout: float = 120,
+    *,
+    content: bytes | None = None,
+    filepath: str = "/",
+) -> dict:
+    url = _upload_url()
+    form = {"token": token, "filearea": "draft", "itemid": str(itemid), "filepath": filepath}
+    logger.info(f"Uploading draft file `{filename}` (itemid={itemid}, filepath={filepath})")
+
+    try:
+        if content is not None:
+            rsp = requests.post(
+                url,
+                data=form,
+                files={"file_1": (filename, io.BytesIO(content))},
+                timeout=(10, timeout),
+                allow_redirects=False,
+            )
+        else:
+            with open(path, "rb") as fh:
+                rsp = requests.post(
+                    url,
+                    data=form,
+                    files={"file_1": (filename, fh)},
+                    timeout=(10, timeout),
+                    allow_redirects=False,
+                )
+    except requests.RequestException as e:
+        kind = type(e).__name__
+        logger.error(f"Network error calling webservice/upload.php: {kind}")
+        hint = f" Moodle took over {timeout:g} s to answer." if isinstance(e, requests.Timeout) else ""
+        raise MoodleAPIError(
+            "network_error",
+            f"Network request failed ({kind}).{hint}",
+            "webservice/upload.php",
+        ) from None
+
+    if rsp.status_code != 200:
+        logger.error(f"Moodle upload HTTP error: {rsp.status_code}")
+        raise MoodleAPIError(
+            "http_error",
+            f"HTTP {rsp.status_code}: {rsp.text[:200]}",
+            "webservice/upload.php",
+        )
+
+    try:
+        data = rsp.json()
+    except ValueError:
+        kind = rsp.headers.get("Content-Type", "unknown type").split(";")[0]
+        snippet = " ".join(re.sub(r"<[^>]+>", " ", rsp.text[:2000]).split())[:200]
+        logger.error(f"Moodle upload returned non-JSON: {kind}, {len(rsp.content)} bytes")
+        raise MoodleAPIError(
+            "invalid_response",
+            f"Moodle did not return JSON ({kind}, {len(rsp.content)} bytes): {snippet or 'empty body'}",
+            "webservice/upload.php",
+        ) from None
+
+    if isinstance(data, dict) and ("error" in data or "errorcode" in data):
+        error_code = data.get("errorcode") or "upload_error"
+        error_msg = data.get("error") or data.get("message") or "Unknown Moodle upload error"
+        logger.error(f"Moodle upload error: [{error_code}] {error_msg}")
+        if error_code in INVALID_TOKEN_CODES:
+            error_msg = f"The Moodle token is invalid or has expired. {LOGIN_HINT}"
+        elif error_code == "uploaddisabled" or (
+            "upload" in error_msg.lower()
+            and any(w in error_msg.lower() for w in ("permission", "allowed", "disabled", "enable"))
+        ):
+            error_msg += " (Ensure the Moodle web service is configured to allow file uploads.)"
+        raise MoodleAPIError(error_code, error_msg, "webservice/upload.php")
+
+    if not isinstance(data, list) or not data:
+        raise MoodleAPIError(
+            "invalid_response",
+            "Unexpected response from Moodle file upload.",
+            "webservice/upload.php",
+        )
+
+    for entry in data:
+        if not isinstance(entry, dict):
+            raise MoodleAPIError(
+                "invalid_response",
+                "Unexpected item in Moodle file upload response.",
+                "webservice/upload.php",
+            )
+        if "error" in entry or "errortype" in entry or "errorcode" in entry:
+            error_code = entry.get("errortype") or entry.get("errorcode") or "upload_error"
+            error_msg = entry.get("error") or entry.get("message") or "File upload failed"
+            logger.error(f"Moodle file upload entry error: [{error_code}] {error_msg}")
+            raise MoodleAPIError(error_code, error_msg, "webservice/upload.php")
+
+    return data[0]
+
+
+def upload_draft_file(
+    path: Path | None = None,
+    filename: str = "",
+    itemid: int = 0,
+    timeout: float = 120,
+    *,
+    content: bytes | None = None,
+    filepath: str = "/",
+) -> dict:
+    """Upload one file (local path or in-memory bytes) to Moodle's draft area via /webservice/upload.php."""
+    if (path is None) == (content is None):
+        raise ValueError("Provide exactly one of 'path' or 'content'.")
+    if not filename:
+        raise ValueError("filename must be non-empty.")
+    _validate_filepath(filepath)
+    token = _current_token()
+    try:
+        return _upload_once(path, filename, itemid, token, timeout, content=content, filepath=filepath)
+    except MoodleAPIError as e:
+        if e.error_code not in INVALID_TOKEN_CODES or not autologin.enabled():
+            raise
+        return _upload_once(
+            path, filename, itemid, autologin.refresh(token), timeout, content=content, filepath=filepath
+        )

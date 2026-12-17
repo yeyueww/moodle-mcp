@@ -22,7 +22,7 @@ The server exposes the following tools.
 | `get_my_courses` | Get all courses the current user is enrolled in |
 | `get_course_content` | Get a course's sections (with summaries) and activities (with dates, restrictions, files and short descriptions) |
 | `get_activity_details` | Full description of any activity, even when it is not shown on the course page; for quizzes also time limit, attempts allowed, grading method, access rules, your attempts and best grade |
-| `search_course_materials` | Search across all course materials by query string |
+| `search_course_materials` | Search every course by activity, section and file names and descriptions, and inside the text of files already read with `read_course_file` (with the page and a snippet of each match) |
 | `get_course_announcements` | Get announcements from course news forums, optionally filtered by course ID |
 | `get_recent_activity` | Get recent activity and updates across courses since a given time |
 
@@ -48,6 +48,10 @@ The server exposes the following tools.
 | `find_relevant_materials` | Find course content relevant to an assignment, ranked by relevance |
 | `decompose_task` | Break an assignment into subtasks with effort, dependencies, and critical path |
 | `create_implementation_plan` | Build a step-by-step plan with timeline, resources, milestones, and risks |
+| `request_upload_link` | *(HTTP server only)* Issue a single-use, 10-minute HTTPS URL to upload one assignment file (up to 25 MiB or the assignment's limit) from Claude's code sandbox before `save_assignment_draft` |
+| `save_assignment_draft` | Upload local (`files`) or sandbox-uploaded (`uploads`) files, keep or remove existing files (`keep_existing_files`, `remove_files`), and/or save online text as a draft submission (does not hand in for grading) |
+| `submit_assignment_for_grading` | Preview a saved draft and, after confirmation with its fingerprint code, hand it in for grading |
+| `remove_assignment_submission` | Preview and, after confirmation with its fingerprint code, permanently remove a submission's files and online text |
 
 ### Grades & progress
 
@@ -162,6 +166,8 @@ The password then lives in the server's environment: keep the env file readable 
 | `MOODLE_MCP_TIMEZONE` | no | Time zone for dates and for what counts as today and this week, as an IANA name. Default `Asia/Taipei` |
 | `MOODLE_MCP_CACHE` | no | In-process caching for read-only Moodle API calls (per-function TTL) and fetched file bytes. Enabled by default; set to `0`, `false` or `off` to disable |
 | `MOODLE_MCP_FILE_CACHE_MB` | no | Total memory budget in MiB for the in-process fetched file byte LRU cache (default `64`, 10-minute TTL; `0` disables) |
+| `MOODLE_MCP_TEXT_STORE` | no | Where the text of files read is kept for `search_course_materials`: in memory until the server stops (default), `off` to keep none, `disk` for `texts.sqlite3` beside the token file, or a file path. The file is created readable by you only; it holds your course materials' text |
+| `MOODLE_MCP_UPLOAD_DIR` | no (required for HTTP local `files` paths) | Directory that local `files` paths passed to `save_assignment_draft` must live inside (symlinks resolved). Over HTTP, `files` paths are refused unless this is set; does not affect `uploads` from `request_upload_link` |
 | `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
 
 Requests send the token in the POST body, not the URL, so it stays out of proxy and access logs. Read-only Moodle API responses are cached in memory per token with function-specific TTLs (bounded to 512 entries), and fetched course file bytes are cached in a 64 MiB LRU (10-minute TTL) so paging through a document does not re-download it.
@@ -170,7 +176,13 @@ Requests send the token in the POST body, not the URL, so it stays out of proxy 
 
 `read_course_file` fetches a file from Moodle's `/webservice/pluginfile.php` into memory with token
 authentication (the Moodle mobile web service allows this) and returns its contents. Nothing is
-written to disk.
+written to disk unless `MOODLE_MCP_TEXT_STORE` says to.
+
+The text of every page it reads is kept (in memory by default) so that `search_course_materials`
+can look inside files already read. There is no full-text index: even 25 million characters
+(10,000 pages) take a plain substring scan about 0.2-0.3 s, and substrings find two-character
+Chinese words such as 矩陣 that FTS5's trigram tokenizer misses. A file replaced on Moodle
+since it was read is not searched until it is read again.
 
 - PDFs and slides: pick pages with `pages`, 1-based, such as `3`, `2-5` or `1,4,7-`. Other text: start
   from a character with `offset`. `max_chars` defaults to 60,000 (at most 140,000), and the result
@@ -206,21 +218,85 @@ pip install git+https://github.com/yeyueww/moodle-mcp
 MCP_BEARER_TOKEN=... MCP_PUBLIC_HOST=moodle-mcp.example.com moodle-mcp-http
 ```
 
-When running the HTTP server, `download_course_file` is registered
+When running the HTTP server, `download_course_file` and `request_upload_link` are registered
 in addition to the stdio tools so Claude's code sandbox can fetch a file's original bytes (for
-example to edit a `.docx`, fill in a form, or convert a file) without sending the MCP bearer token:
+example to edit a `.docx`, fill in a form, or convert a file) and send assignment files back
+without sending the MCP bearer token:
 
-- **How it works:** `download_course_file` resolves the file on Moodle and returns an HTTPS
+- **How downloads work:** `download_course_file` resolves the file on Moodle and returns an HTTPS
   `/download/<token>` URL valid for 5 minutes and **single-use** (at most 64 outstanding links at a
   time, 25 MiB file limit). The token is consumed on the first `GET` even if the fetch fails (`HEAD`
   returns the headers without consuming it). Before streaming the bytes, the server re-checks Moodle
   access, user identity, file size and modification time.
 - **Allowlist & reverse proxy:** Claude's code sandbox must be allowed to reach your server's
   domain (`MCP_PUBLIC_HOST`) under **Settings > Capabilities** (network egress allowlist) in
-  claude.ai, and your reverse proxy must forward `/download/` as well as `/mcp` to `moodle-mcp-http`.
-- **Logs & privacy:** Because the URL itself is the credential, treat download links as secrets and
-  note that reverse proxy (and HTTP server) access logs will contain the single-use tokens in
-  `/download/<token>` paths; restrict access to those logs or redact `/download/`.
+  claude.ai, and your reverse proxy must forward `/download/` and `/upload/` as well as `/mcp` to
+  `moodle-mcp-http` (allowing request bodies up to 25 MiB on `/upload/`).
+- **Logs & privacy:** Because the URL itself is the credential, treat download and upload links as
+  secrets and note that reverse proxy (and HTTP server) access logs will contain the single-use
+  tokens in `/download/<token>` and `/upload/<token>` paths; restrict access to those logs or
+  redact `/download/` and `/upload/`.
+
+## Saving and handing in assignments
+
+Three tools write to Moodle assignments, kept separate on purpose so saving work stays safe and
+repeatable while handing in for grading (which may lock the submission) or removing a whole
+submission (which cannot be undone) requires explicit confirmation. Course files themselves are
+never written back to Moodle.
+
+- **`save_assignment_draft`** uploads local files (`files`, absolute paths on the machine running
+  the server) or staged HTTP uploads (`uploads`, ids from `request_upload_link`) and/or saves online
+  text as a draft. Online text is plain text, kept as written (code with `<` and `>` included),
+  unless `online_text_is_html=true`. By default, passing `files` or `uploads` replaces all existing
+  submission files on Moodle (requiring `replace_existing_files=true` when files already exist),
+  while a text-only save leaves existing files untouched. If an assignment has no draft stage
+  (`submissiondrafts=0`), saving hands it in immediately and is refused unless
+  `allow_immediate_submission=true`.
+- **Adding or removing individual files (`keep_existing_files`, `remove_files`):** Set
+  `keep_existing_files=true` to keep existing submission files while adding new ones, or pass
+  `remove_files` to drop named files (or full paths such as `"/code/main.py"` when files in
+  subfolders share a name) while keeping the rest. Because Moodle has no web service to copy
+  existing submission files back into a draft area, keep mode re-downloads each kept file into
+  memory (up to 25 MiB per file and 100 MiB total; empty 0-byte files cannot be kept) and uploads
+  it again into the new draft area — so Moodle updates kept files' modification timestamps to the
+  time of the save. Emptying the file area sends an empty draft itemid and keeps the online text;
+  a save that would leave both files and online text empty is refused (use
+  `remove_assignment_submission` instead).
+- **Handing in files over the HTTP server (`request_upload_link`):** Call `request_upload_link` to
+  get a single-use `/upload/<token>` URL and `upload_id`, send the raw file from Claude's code
+  sandbox with `curl -sS --fail-with-body -T "<file>" "<upload_url>"` (raw `POST` is also accepted),
+  and then pass `uploads=["<upload_id>"]` to `save_assignment_draft`. Limits: 10 minutes to send
+  the file, 30 minutes after upload to call `save_assignment_draft`, up to 25 MiB (or the
+  assignment's limit), one file per link, and retries on the same link are allowed after failed
+  attempts (such as 400/413/415) until one succeeds. Nothing is saved to Moodle until
+  `save_assignment_draft` runs, and staged files are deleted once saved. Your reverse proxy must
+  forward `/upload/` (allowing bodies up to 25 MiB) and treat `/upload/` paths in access logs as
+  sensitive.
+- **`submit_assignment_for_grading`** is a two-step flow. Calling it without `confirmation` changes
+  nothing and returns a preview (files, online text word count, due date, whether it will be late, any
+  submission statement) along with a 12-character fingerprint code of the current draft. Calling it
+  again with that `confirmation` code (and `accept_statement=true` when a submission statement is
+  required) hands the draft in; if the draft changed in the meantime, the code no longer matches and a
+  new preview is required.
+- **`remove_assignment_submission`** is a two-step preview/confirm flow (with an action-scoped
+  fingerprint code separate from `submit_assignment_for_grading`). Calling it without `confirmation`
+  returns a preview of everything that will be deleted; confirming permanently removes all
+  submission files and online text and returns the submission to "not submitted". It cannot be
+  undone, only works while the submission is editable (`canedit`), and requires a recent Moodle
+  version supporting `mod_assign_remove_submission`. On team assignments, Moodle's web service
+  checks only your individual submission record and may answer "not found" even when the group has
+  a submission — remove the group submission in the browser in that case.
+- **Local path restriction (`MOODLE_MCP_UPLOAD_DIR`):** Applies only to local `files` paths passed
+  to `save_assignment_draft`, not to `uploads` sent through `request_upload_link`. Set
+  `MOODLE_MCP_UPLOAD_DIR` to confine local `files` paths to a single directory (symlinks are
+  resolved before checking). In the HTTP server (`moodle-mcp-http`), `MOODLE_MCP_UPLOAD_DIR` is
+  required for `files` paths — when unset, local `files` paths are refused so a remote caller cannot
+  upload arbitrary files from the server's disk.
+- **Moodle permissions:** The Moodle web service token must allow `mod_assign_save_submission`,
+  `mod_assign_submit_for_grading`, file uploads via `/webservice/upload.php`, and — for emptying
+  the file area or removing a whole submission — `core_files_get_unused_draft_itemid` (falls back
+  to a random draft id if unavailable) and `mod_assign_remove_submission`. The official
+  `Moodle mobile web service` allows these on recent Moodle versions.
 
 ## Development
 

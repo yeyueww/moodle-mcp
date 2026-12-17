@@ -83,10 +83,12 @@ def _token_from_url(url: str) -> str:
 
 @pytest.fixture
 def restore_mcp_tools():
-    had_tool = server.mcp._tool_manager.get_tool("download_course_file") is not None
+    http_tools = ("download_course_file", "request_upload_link")
+    had_tools = {name: server.mcp._tool_manager.get_tool(name) is not None for name in http_tools}
     yield
-    if not had_tool and server.mcp._tool_manager.get_tool("download_course_file") is not None:
-        server.mcp.remove_tool("download_course_file")
+    for name, had in had_tools.items():
+        if not had and server.mcp._tool_manager.get_tool(name) is not None:
+            server.mcp.remove_tool(name)
 
 
 def test_issue_and_get_returns_bytes_headers_and_chinese_filename(monkeypatch):
