@@ -4,6 +4,7 @@ from mcp.types import ToolAnnotations
 from . import activities
 from . import api
 from . import files
+from . import submissions
 from .logger import logger
 
 mcp = MCPServer("moodle-mcp", dependencies=["glom", "requests"])
@@ -218,6 +219,44 @@ def decompose_task(assignid: int) -> api.TaskDecomposition:
 def create_implementation_plan(assignid: int) -> api.ImplementationPlan:
     """Create a step-by-step implementation plan for completing an assignment, with timeline, resources, milestones, and risk factors"""
     return api.create_implementation_plan(assignid)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                      idempotent_hint=False, open_world_hint=True))
+def save_assignment_draft(assignid: int, files: list[str] | None = None, online_text: str | None = None,
+                          replace_existing_files: bool = False,
+                          allow_immediate_submission: bool = False,
+                          online_text_is_html: bool = False) -> submissions.DraftResult:
+    """Save files and/or online text as your submission draft for an assignment.
+
+    files are absolute paths on the machine running this server. The files given become the whole
+    file submission (any file already there is removed, so replace_existing_files=true is required
+    when there are existing files). online_text replaces any previous online text; it is plain text
+    (kept as written, code included) unless online_text_is_html=true. This does NOT
+    hand the assignment in — submit_assignment_for_grading does that (unless the assignment has no
+    draft stage, which requires allow_immediate_submission=true). Only call this when the user
+    asked to save these files or text.
+    """
+    return submissions.save_assignment_draft(
+        assignid, files, online_text, replace_existing_files, allow_immediate_submission,
+        online_text_is_html,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                      idempotent_hint=False, open_world_hint=True))
+def submit_assignment_for_grading(assignid: int, confirmation: str | None = None,
+                                  accept_statement: bool = False) -> submissions.SubmitResult:
+    """Hand a saved assignment draft in for grading (two calls: preview, then confirm).
+
+    Called without confirmation, this changes nothing and returns a preview (files, online text
+    length, due date, whether it will be late, and any submission statement) and a confirmation
+    code. Show that preview to the user, and only after they say yes call again with that code
+    (and accept_statement=true when there is a statement the user accepted). After handing in,
+    the user may be unable to change the submission until a teacher reverts it to draft. Never
+    call this unless the user asked to hand in.
+    """
+    return submissions.submit_assignment_for_grading(assignid, confirmation, accept_statement)
 
 
 def main():

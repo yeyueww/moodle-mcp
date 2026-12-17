@@ -80,9 +80,13 @@ def run(name, arguments=None):
     return data, "\n".join(texts)
 
 
+# Write tools are tested separately in tests/test_submissions.py.
+WRITE_TOOLS = {"save_assignment_draft", "submit_assignment_for_grading"}
+
+
 def test_the_harness_covers_every_tool():
     tools = {t.name for t in asyncio.run(mcp.list_tools())}
-    assert tools == set(CALLS)
+    assert tools == set(CALLS) | WRITE_TOOLS
 
 
 @pytest.mark.parametrize("name", sorted(CALLS))

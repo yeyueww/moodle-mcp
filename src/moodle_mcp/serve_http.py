@@ -9,8 +9,10 @@ Environment variables:
   MOODLE_TOKEN      your Moodle web service token                        (required)
   MCP_BEARER_TOKEN  a long random secret; Claude must send it as
                     "Authorization: Bearer <secret>"                      (required)
-  MCP_PUBLIC_HOST   the public hostname, e.g. moodle-mcp.example.com     (required)
-  MCP_PORT          local port to listen on (default 8000)
+  MCP_PUBLIC_HOST        the public hostname, e.g. moodle-mcp.example.com     (required)
+  MCP_PORT               local port to listen on (default 8000)
+  MOODLE_MCP_UPLOAD_DIR  directory that local files uploaded by save_assignment_draft
+                         must reside in; unset disables file uploads over HTTP (optional)
 
 Run it with ``moodle-mcp-http`` (installed by ``pip install``), ``python -m moodle_mcp.serve_http``
 or ``uvicorn moodle_mcp.serve_http:app``.
@@ -35,7 +37,7 @@ import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
-from moodle_mcp import downloads
+from moodle_mcp import downloads, submissions
 from moodle_mcp.server import mcp
 
 
@@ -58,6 +60,7 @@ class RequireBearer:
 
 def build_app(bearer: str, public_host: str, port: int = 8000):
     """Build the ASGI app serving MCP over Streamable HTTP and single-use file downloads."""
+    submissions.UPLOAD_DIR_REQUIRED = True
     downloads.register(mcp, base_url=f"https://{public_host}")
 
     security = TransportSecuritySettings(
