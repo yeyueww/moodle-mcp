@@ -46,8 +46,9 @@ The server exposes the following tools.
 | `decompose_task` | Break an assignment into subtasks with effort, dependencies, and critical path |
 | `create_implementation_plan` | Build a step-by-step plan with timeline, resources, milestones, and risks |
 | `request_upload_link` | *(HTTP server only)* Issue a single-use, 10-minute HTTPS URL to upload one assignment file (up to 25 MiB or the assignment's limit) from Claude's code sandbox before `save_assignment_draft` |
-| `save_assignment_draft` | Upload local (`files`) or sandbox-uploaded (`uploads`) files and/or save online text as a draft submission (does not hand in for grading) |
+| `save_assignment_draft` | Upload local (`files`) or sandbox-uploaded (`uploads`) files, keep or remove existing files (`keep_existing_files`, `remove_files`), and/or save online text as a draft submission (does not hand in for grading) |
 | `submit_assignment_for_grading` | Preview a saved draft and, after confirmation with its fingerprint code, hand it in for grading |
+| `remove_assignment_submission` | Preview and, after confirmation with its fingerprint code, permanently remove a submission's files and online text |
 
 ### Grades & progress
 
@@ -235,18 +236,29 @@ without sending the MCP bearer token:
 
 ## Saving and handing in assignments
 
-Two tools write to Moodle assignments, kept separate on purpose so saving work stays safe and
-repeatable while handing in for grading (which may lock the submission) requires explicit confirmation.
-Course files themselves are never written back to Moodle.
+Three tools write to Moodle assignments, kept separate on purpose so saving work stays safe and
+repeatable while handing in for grading (which may lock the submission) or removing a whole
+submission (which cannot be undone) requires explicit confirmation. Course files themselves are
+never written back to Moodle.
 
 - **`save_assignment_draft`** uploads local files (`files`, absolute paths on the machine running
   the server) or staged HTTP uploads (`uploads`, ids from `request_upload_link`) and/or saves online
   text as a draft. Online text is plain text, kept as written (code with `<` and `>` included),
-  unless `online_text_is_html=true`. Passing `files` or `uploads` replaces all existing submission
-  files on Moodle (requiring `replace_existing_files=true` when files already exist), while a
-  text-only save leaves existing files untouched. If an assignment has no draft stage
+  unless `online_text_is_html=true`. By default, passing `files` or `uploads` replaces all existing
+  submission files on Moodle (requiring `replace_existing_files=true` when files already exist),
+  while a text-only save leaves existing files untouched. If an assignment has no draft stage
   (`submissiondrafts=0`), saving hands it in immediately and is refused unless
   `allow_immediate_submission=true`.
+- **Adding or removing individual files (`keep_existing_files`, `remove_files`):** Set
+  `keep_existing_files=true` to keep existing submission files while adding new ones, or pass
+  `remove_files` to drop named files (or full paths such as `"/code/main.py"` when files in
+  subfolders share a name) while keeping the rest. Because Moodle has no web service to copy
+  existing submission files back into a draft area, keep mode re-downloads each kept file into
+  memory (up to 25 MiB per file and 100 MiB total; empty 0-byte files cannot be kept) and uploads
+  it again into the new draft area — so Moodle updates kept files' modification timestamps to the
+  time of the save. Emptying the file area sends an empty draft itemid and keeps the online text;
+  a save that would leave both files and online text empty is refused (use
+  `remove_assignment_submission` instead).
 - **Handing in files over the HTTP server (`request_upload_link`):** Call `request_upload_link` to
   get a single-use `/upload/<token>` URL and `upload_id`, send the raw file from Claude's code
   sandbox with `curl -sS --fail-with-body -T "<file>" "<upload_url>"` (raw `POST` is also accepted),
@@ -263,6 +275,14 @@ Course files themselves are never written back to Moodle.
   again with that `confirmation` code (and `accept_statement=true` when a submission statement is
   required) hands the draft in; if the draft changed in the meantime, the code no longer matches and a
   new preview is required.
+- **`remove_assignment_submission`** is a two-step preview/confirm flow (with an action-scoped
+  fingerprint code separate from `submit_assignment_for_grading`). Calling it without `confirmation`
+  returns a preview of everything that will be deleted; confirming permanently removes all
+  submission files and online text and returns the submission to "not submitted". It cannot be
+  undone, only works while the submission is editable (`canedit`), and requires a recent Moodle
+  version supporting `mod_assign_remove_submission`. On team assignments, Moodle's web service
+  checks only your individual submission record and may answer "not found" even when the group has
+  a submission — remove the group submission in the browser in that case.
 - **Local path restriction (`MOODLE_MCP_UPLOAD_DIR`):** Applies only to local `files` paths passed
   to `save_assignment_draft`, not to `uploads` sent through `request_upload_link`. Set
   `MOODLE_MCP_UPLOAD_DIR` to confine local `files` paths to a single directory (symlinks are
@@ -270,8 +290,10 @@ Course files themselves are never written back to Moodle.
   required for `files` paths — when unset, local `files` paths are refused so a remote caller cannot
   upload arbitrary files from the server's disk.
 - **Moodle permissions:** The Moodle web service token must allow `mod_assign_save_submission`,
-  `mod_assign_submit_for_grading`, and file uploads via `/webservice/upload.php`. The official
-  `Moodle mobile web service` allows all of these by default.
+  `mod_assign_submit_for_grading`, file uploads via `/webservice/upload.php`, and — for emptying
+  the file area or removing a whole submission — `core_files_get_unused_draft_itemid` (falls back
+  to a random draft id if unavailable) and `mod_assign_remove_submission`. The official
+  `Moodle mobile web service` allows these on recent Moodle versions.
 
 ## Development
 

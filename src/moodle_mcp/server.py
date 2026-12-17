@@ -227,14 +227,22 @@ def save_assignment_draft(assignid: int, files: list[str] | None = None, online_
                           uploads: list[str] | None = None,
                           replace_existing_files: bool = False,
                           allow_immediate_submission: bool = False,
-                          online_text_is_html: bool = False) -> submissions.DraftResult:
+                          online_text_is_html: bool = False,
+                          keep_existing_files: bool = False,
+                          remove_files: list[str] | None = None) -> submissions.DraftResult:
     """Save files and/or online text as your submission draft for an assignment.
 
     files are absolute paths on the machine running this server. Over the HTTP server, pass upload
-    ids from request_upload_link in uploads instead of paths. The files given become the whole
-    file submission (any file already there is removed, so replace_existing_files=true is required
-    when there are existing files). online_text replaces any previous online text; it is plain text
-    (kept as written, code included) unless online_text_is_html=true. This does NOT
+    ids from request_upload_link in uploads instead of paths. By default, passing files or uploads
+    replaces all existing submission files (requiring replace_existing_files=true when files
+    already exist). Set keep_existing_files=true to keep files already on Moodle and add new ones
+    (kept files are re-downloaded and re-uploaded, so teachers will see their modification time as
+    now; overwriting a same-name root file still requires replace_existing_files=true). Pass
+    remove_files to drop specific existing files (by filename, or full path such as
+    "/code/main.py" when names clash) while keeping the rest, which likewise re-uploads kept files
+    with the current modification time. To remove the whole submission (all files and online text),
+    use remove_assignment_submission instead. online_text replaces any previous online text; it is
+    plain text (kept as written, code included) unless online_text_is_html=true. This does NOT
     hand the assignment in — submit_assignment_for_grading does that (unless the assignment has no
     draft stage, which requires allow_immediate_submission=true). Only call this when the user
     asked to save these files or text.
@@ -247,6 +255,8 @@ def save_assignment_draft(assignid: int, files: list[str] | None = None, online_
         replace_existing_files=replace_existing_files,
         allow_immediate_submission=allow_immediate_submission,
         online_text_is_html=online_text_is_html,
+        keep_existing_files=keep_existing_files,
+        remove_files=remove_files,
     )
 
 
@@ -264,6 +274,21 @@ def submit_assignment_for_grading(assignid: int, confirmation: str | None = None
     call this unless the user asked to hand in.
     """
     return submissions.submit_assignment_for_grading(assignid, confirmation, accept_statement)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                      idempotent_hint=False, open_world_hint=True))
+def remove_assignment_submission(assignid: int, confirmation: str | None = None) -> submissions.RemoveResult:
+    """Remove everything in your submission (all files and the online text) and return it to "not
+    submitted" (two calls: preview, then confirm); it cannot be undone (the files are gone from
+    Moodle).
+
+    Called without confirmation, this changes nothing and returns a preview with a confirmation
+    code; show it to the user and only after they say yes call again with that code. To delete
+    only some files, use save_assignment_draft with remove_files instead. Never call this unless
+    the user asked to remove the submission.
+    """
+    return submissions.remove_assignment_submission(assignid, confirmation)
 
 
 def main():

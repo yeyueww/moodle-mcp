@@ -6,10 +6,12 @@ import html
 import json
 from pathlib import Path
 import re
+import secrets
 
 from typing_extensions import TypedDict
 
-from . import api, moodle
+from . import api, files as files_mod, moodle
+from .files import FileReadError
 from .logger import logger
 from .moodle import APIFunction, MoodleAPIError, get_moodle_api_data
 from .timeutil import now_ts
@@ -18,6 +20,15 @@ from .utils import getenv
 UPLOAD_DIR_ENV = "MOODLE_MCP_UPLOAD_DIR"
 # Set to True by serve_http.build_app so remote HTTP callers cannot read arbitrary server files.
 UPLOAD_DIR_REQUIRED = False
+MAX_KEPT_TOTAL_BYTES = 100 * 1024 * 1024
+_UNKNOWN_REMOVE_FN_CODES = {
+    "invalidfunction",
+    "unknownfunction",
+    "dml_missing_record_exception",
+    "invalidrecord",
+    "accessexception",
+    "webservice_access_exception",
+}
 
 class SubmittedFile(TypedDict):
     filename: str
@@ -47,6 +58,17 @@ class SubmitResult(TypedDict):
     confirmation: str | None
     submitted: bool
     changed: bool
+    note: str
+
+
+class RemoveResult(TypedDict):
+    assignment: str
+    course: str
+    status: str | None
+    files: list[SubmittedFile]
+    online_text_words: int
+    confirmation: str | None
+    removed: bool
     note: str
 
 
@@ -121,6 +143,34 @@ def _submission(status_data: dict) -> dict:
     return lastattempt.get("teamsubmission") or lastattempt.get("submission") or {}
 
 
+def _normalize_filepath(filepath: str | None) -> str:
+    """Normalise a Moodle file's filepath, defaulting to '/'."""
+    return filepath if filepath else "/"
+
+
+def _full_path(filepath: str, filename: str) -> str:
+    """Full path inside the submission file area, e.g. '/report.pdf' or '/code/main.py'."""
+    fp = _normalize_filepath(filepath)
+    if not fp.startswith("/"):
+        fp = "/" + fp
+    if not fp.endswith("/"):
+        fp = fp + "/"
+    return f"{fp}{filename}"
+
+
+def _display_name(filepath: str, filename: str) -> str:
+    """Plain filename for root files ('report.pdf'); full path for subfolder files ('/code/main.py')."""
+    fp = _normalize_filepath(filepath)
+    return filename if fp == "/" else _full_path(fp, filename)
+
+
+def _submitted_files(files_raw: list[dict]) -> list[SubmittedFile]:
+    return [
+        {"filename": _display_name(f["filepath"], f["filename"]), "filesize": f["filesize"]}
+        for f in files_raw
+    ]
+
+
 def _current_files(submission: dict) -> list[dict]:
     """Files currently in the submission's 'file' plugin."""
     found: list[dict] = []
@@ -132,8 +182,11 @@ def _current_files(submission: dict) -> list[dict]:
                 found.append(
                     {
                         "filename": f.get("filename") or "",
+                        "filepath": _normalize_filepath(f.get("filepath")),
                         "filesize": int(f.get("filesize") or 0),
                         "timemodified": int(f.get("timemodified") or 0),
+                        "fileurl": f.get("fileurl") or "",
+                        "mimetype": f.get("mimetype") or "",
                     }
                 )
     return found
@@ -338,11 +391,23 @@ def _validate_assignment_files(
     return validated
 
 
-def _fingerprint(assignid: int, submission: dict, files_raw: list[dict], text: str) -> str:
-    """Stateless 12-hex-char fingerprint of the current draft state."""
+def _fingerprint(
+    assignid: int,
+    submission: dict,
+    files_raw: list[dict],
+    text: str,
+    purpose: str = "submit",
+) -> str:
+    """Stateless 12-hex-char fingerprint of the current submission state, scoped by action purpose."""
     text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    file_tuples = sorted([f["filename"], f["filesize"], f["timemodified"]] for f in files_raw)
+    file_tuples = sorted(
+        [f["filename"], f["filesize"], f["timemodified"]]
+        if _normalize_filepath(f.get("filepath")) == "/"
+        else [f["filename"], f["filesize"], f["timemodified"], _normalize_filepath(f.get("filepath"))]
+        for f in files_raw
+    )
     payload = [
+        purpose,
         assignid,
         submission.get("id"),
         submission.get("timemodified"),
@@ -351,6 +416,126 @@ def _fingerprint(assignid: int, submission: dict, files_raw: list[dict], text: s
     ]
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _resolve_remove_targets(existing_files: list[dict], remove_list: list[str]) -> set[tuple[str, str]]:
+    """Resolve remove_files entries to (filepath, filename) keys against existing submission files."""
+    removed_keys: set[tuple[str, str]] = set()
+    for target in remove_list:
+        if target.startswith("/"):
+            matches = [ef for ef in existing_files if _full_path(ef["filepath"], ef["filename"]) == target]
+        else:
+            matches = [ef for ef in existing_files if ef["filename"] == target]
+        if not matches:
+            if existing_files:
+                current = ", ".join(_full_path(ef["filepath"], ef["filename"]) for ef in existing_files)
+                detail = f"Current files: {current}."
+            else:
+                detail = "The submission currently has no files."
+            raise MoodleAPIError(
+                "file_not_in_submission",
+                f"File '{target}' is not in the current submission. {detail}",
+                "save_assignment_draft",
+            )
+        if len(matches) > 1:
+            paths = ", ".join(sorted(_full_path(ef["filepath"], ef["filename"]) for ef in matches))
+            raise MoodleAPIError(
+                "ambiguous_filename",
+                f"Multiple files named '{target}' exist in the submission: {paths}. "
+                "Specify the full path to remove (for example, '/code/main.py').",
+                "save_assignment_draft",
+            )
+        removed_keys.add((matches[0]["filepath"], matches[0]["filename"]))
+    return removed_keys
+
+
+def _check_kept_files(kept_files: list[dict]) -> None:
+    """Validate kept files before downloading: non-empty, within per-file limit, valid path, total cap."""
+    total_bytes = 0
+    for ef in kept_files:
+        label = _display_name(ef["filepath"], ef["filename"])
+        size = ef["filesize"]
+        if size <= 0:
+            raise MoodleAPIError(
+                "existing_file_unavailable",
+                f"Existing file '{label}' is empty (0 bytes) and cannot be kept automatically; "
+                "remove it with remove_files or re-send it in files/uploads.",
+                "save_assignment_draft",
+            )
+        if size > files_mod.MAX_FILE_BYTES:
+            limit_mib = files_mod.MAX_FILE_BYTES // (1024 * 1024)
+            raise MoodleAPIError(
+                "existing_file_unavailable",
+                f"Existing file '{label}' is {size} bytes, exceeding the {limit_mib} MiB "
+                "download limit and cannot be kept automatically. Update the submission in the browser "
+                "or replace files instead.",
+                "save_assignment_draft",
+            )
+        moodle._validate_filepath(ef["filepath"])
+        total_bytes += size
+    if total_bytes > MAX_KEPT_TOTAL_BYTES:
+        cap_mib = MAX_KEPT_TOTAL_BYTES // (1024 * 1024)
+        raise MoodleAPIError(
+            "too_much_to_keep",
+            f"Kept files total {total_bytes} bytes, exceeding the {cap_mib} MiB memory limit. "
+            "Update the submission in the browser or keep fewer files.",
+            "save_assignment_draft",
+        )
+
+
+def _download_kept_files(kept_files: list[dict]) -> list[tuple[dict, bytes]]:
+    """Download every kept file into memory before any upload begins."""
+    downloaded: list[tuple[dict, bytes]] = []
+    total_actual = 0
+    for ef in kept_files:
+        label = _display_name(ef["filepath"], ef["filename"])
+        metadata = {
+            "filename": ef["filename"],
+            "filesize": ef["filesize"],
+            "timemodified": ef["timemodified"],
+            "mimetype": ef["mimetype"],
+        }
+        try:
+            data = files_mod._fetch(metadata, ef["fileurl"])
+        except FileReadError as exc:
+            raise MoodleAPIError(
+                "existing_file_unavailable",
+                f"Could not download existing file '{label}' from Moodle: {exc}",
+                "save_assignment_draft",
+            ) from None
+        total_actual += len(data)
+        if total_actual > MAX_KEPT_TOTAL_BYTES:
+            cap_mib = MAX_KEPT_TOTAL_BYTES // (1024 * 1024)
+            raise MoodleAPIError(
+                "too_much_to_keep",
+                f"Kept files exceed the {cap_mib} MiB memory limit. "
+                "Update the submission in the browser or keep fewer files.",
+                "save_assignment_draft",
+            )
+        downloaded.append((ef, data))
+    return downloaded
+
+
+def _get_unused_draft_itemid() -> int:
+    """Get an empty draft area itemid from Moodle, falling back to a random Moodle-range id."""
+    try:
+        data = get_moodle_api_data(
+            APIFunction.core_files_get_unused_draft_itemid,
+            use_original_data=True,
+        )
+        itemid = int((data or {}).get("itemid") or 0) if isinstance(data, dict) else 0
+        if itemid > 0:
+            return itemid
+        logger.warning(
+            "core_files_get_unused_draft_itemid did not return a valid itemid; "
+            "falling back to random draft itemid"
+        )
+    except MoodleAPIError as exc:
+        logger.warning(
+            f"core_files_get_unused_draft_itemid failed ([{exc.error_code}] {exc.message}); "
+            "falling back to random draft itemid"
+        )
+    return secrets.randbelow(999_999_999) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -366,18 +551,25 @@ def save_assignment_draft(
     replace_existing_files: bool = False,
     allow_immediate_submission: bool = False,
     online_text_is_html: bool = False,
+    keep_existing_files: bool = False,
+    remove_files: list[str] | None = None,
 ) -> DraftResult:
     """Save files and/or online text as a draft submission (all checks before uploading)."""
     file_paths = list(files) if files else []
     upload_ids = list(uploads) if uploads else []
-    has_files = bool(file_paths or upload_ids)
+    remove_list = list(remove_files) if remove_files else []
+    has_new_files = bool(file_paths or upload_ids)
+    has_remove = bool(remove_list)
     has_text = bool(online_text and online_text.strip())
-    if not has_files and not has_text:
+    if not has_new_files and not has_text and not has_remove:
         raise MoodleAPIError(
             "nothing_to_save",
-            "Provide at least one file, upload id, or non-empty online_text to save.",
+            "Provide at least one file, upload id, remove_files entry, or non-empty online_text to save.",
             "save_assignment_draft",
         )
+
+    touches_files = has_new_files or has_remove
+    keep_mode = bool(keep_existing_files or has_remove)
 
     assignment, course_name = _assignment(assignid)
     status_data = _status(assignid)
@@ -394,7 +586,7 @@ def save_assignment_draft(
 
     file_enabled = _file_submissions_enabled(assignment)
     text_enabled = _onlinetext_enabled(assignment)
-    if has_files and not file_enabled:
+    if touches_files and not file_enabled:
         raise MoodleAPIError(
             "files_not_enabled",
             "File submissions are not enabled for this assignment.",
@@ -424,7 +616,7 @@ def save_assignment_draft(
 
     uploads_mod = None
     validated_files: list[tuple[Path, str, bool]] = []
-    if has_files:
+    if has_new_files:
         local_candidates = _validate_local_files(file_paths)
         combined: list[tuple[Path, str, int, bool]] = [
             (resolved, name, size, False) for resolved, name, size in local_candidates
@@ -457,20 +649,49 @@ def save_assignment_draft(
                 )
 
     existing_files = _current_files(submission)
-    if has_files and existing_files and not replace_existing_files:
-        names = ", ".join(f["filename"] for f in existing_files)
-        raise MoodleAPIError(
-            "would_replace_files",
-            f"The submission already has file(s): {names}. Passing files replaces all of them "
-            "(include any existing files you want to keep in `files`, since this tool cannot "
-            "re-upload files already on Moodle), and set replace_existing_files=True to proceed.",
-            "save_assignment_draft",
-        )
+    kept_files: list[dict] = []
+    if touches_files:
+        if keep_mode:
+            removed_keys = _resolve_remove_targets(existing_files, remove_list) if has_remove else set()
+            remaining = [ef for ef in existing_files if (ef["filepath"], ef["filename"]) not in removed_keys]
+            new_root_names = {name for _, name, _ in validated_files}
+            colliding = [
+                ef for ef in remaining if ef["filepath"] == "/" and ef["filename"] in new_root_names
+            ]
+            if colliding and not replace_existing_files:
+                names = ", ".join(_display_name(f["filepath"], f["filename"]) for f in colliding)
+                raise MoodleAPIError(
+                    "would_replace_files",
+                    f"New file(s) would overwrite existing file(s) in the submission: {names}. "
+                    "Pass replace_existing_files=True to replace those file(s) while keeping the other existing files.",
+                    "save_assignment_draft",
+                )
+            colliding_keys = {(f["filepath"], f["filename"]) for f in colliding}
+            kept_files = [ef for ef in remaining if (ef["filepath"], ef["filename"]) not in colliding_keys]
+
+            max_files = _config_int(assignment, "file", "maxfilesubmissions")
+            final_count = len(kept_files) + len(validated_files)
+            if max_files > 0 and final_count > max_files:
+                raise MoodleAPIError(
+                    "too_many_files",
+                    f"Too many files ({final_count} total: {len(kept_files)} kept + {len(validated_files)} new); "
+                    f"this assignment allows at most {max_files}.",
+                    "save_assignment_draft",
+                )
+        elif existing_files and not replace_existing_files:
+            names = ", ".join(_display_name(f["filepath"], f["filename"]) for f in existing_files)
+            raise MoodleAPIError(
+                "would_replace_files",
+                f"The submission already has file(s): {names}. "
+                "Pass keep_existing_files=True to keep the files already on Moodle and add the new ones, "
+                "or pass replace_existing_files=True to replace all existing files with the new ones.",
+                "save_assignment_draft",
+            )
 
     existing_text, existing_text_format = _current_text_field(submission)
     # Moodle runs every enabled plugin's save(): online text left out is saved as empty, so a
-    # files-only save sends the current text back (an empty editor when there is none).
-    resend_existing_text = has_files and not has_text and text_enabled
+    # files-touching save sends the current text back (an empty editor when there is none).
+    resend_existing_text = touches_files and not has_text and text_enabled
     if resend_existing_text and "pluginfile.php" in existing_text:
         raise MoodleAPIError(
             "would_change_text",
@@ -479,33 +700,73 @@ def save_assignment_draft(
             "save_assignment_draft",
         )
 
-    # All checks passed: upload files to draft area, then save submission.
+    final_files_empty = touches_files and not kept_files and not validated_files
+    if final_files_empty:
+        has_text_after = has_text or (text_enabled and _word_count(existing_text) > 0)
+        if not has_text_after:
+            raise MoodleAPIError(
+                "would_empty_submission",
+                "Removing all files would leave the submission empty (no files and no online text), "
+                "which Moodle refuses. Use remove_assignment_submission to remove the whole submission instead.",
+                "save_assignment_draft",
+            )
+
+    if kept_files:
+        _check_kept_files(kept_files)
+
+    # All checks passed: download kept files first, then upload to draft area, then save.
     draft_itemid = 0
-    uploaded_names: list[str] = []
-    for resolved, name, is_upload in validated_files:
-        try:
-            record = moodle.upload_draft_file(resolved, name, itemid=draft_itemid)
-        except OSError:
-            if is_upload:
-                raise MoodleAPIError(
-                    "unknown_upload",
-                    f"Uploaded file '{name}' is no longer available; "
-                    "call request_upload_link for a new link.",
-                    "save_assignment_draft",
-                ) from None
-            raise
-        if draft_itemid == 0:
-            draft_itemid = int(record.get("itemid") or 0)
-            if not draft_itemid:
-                raise MoodleAPIError(
-                    "upload_error",
-                    "Moodle file upload did not return a draft itemid.",
-                    "webservice/upload.php",
+    expected_files: set[tuple[str, str]] = set()
+    if touches_files:
+        if final_files_empty:
+            draft_itemid = _get_unused_draft_itemid()
+        else:
+            kept_blobs = _download_kept_files(kept_files) if kept_files else []
+            for ef, data in kept_blobs:
+                record = moodle.upload_draft_file(
+                    filename=ef["filename"],
+                    itemid=draft_itemid,
+                    content=data,
+                    filepath=ef["filepath"],
                 )
-        uploaded_names.append(record.get("filename") or name)
+                if draft_itemid == 0:
+                    draft_itemid = int(record.get("itemid") or 0)
+                    if not draft_itemid:
+                        raise MoodleAPIError(
+                            "upload_error",
+                            "Moodle file upload did not return a draft itemid.",
+                            "webservice/upload.php",
+                        )
+                returned_fp = _normalize_filepath(record.get("filepath") or ef["filepath"])
+                returned_name = record.get("filename") or ef["filename"]
+                expected_files.add((returned_fp, returned_name))
+
+            for resolved, name, is_upload in validated_files:
+                try:
+                    record = moodle.upload_draft_file(resolved, name, itemid=draft_itemid)
+                except OSError:
+                    if is_upload:
+                        raise MoodleAPIError(
+                            "unknown_upload",
+                            f"Uploaded file '{name}' is no longer available; "
+                            "call request_upload_link for a new link.",
+                            "save_assignment_draft",
+                        ) from None
+                    raise
+                if draft_itemid == 0:
+                    draft_itemid = int(record.get("itemid") or 0)
+                    if not draft_itemid:
+                        raise MoodleAPIError(
+                            "upload_error",
+                            "Moodle file upload did not return a draft itemid.",
+                            "webservice/upload.php",
+                        )
+                returned_fp = _normalize_filepath(record.get("filepath") or "/")
+                returned_name = record.get("filename") or name
+                expected_files.add((returned_fp, returned_name))
 
     params: dict[str, str] = {"assignmentid": str(assignid)}
-    if has_files:
+    if touches_files:
         params["plugindata[files_filemanager]"] = str(draft_itemid)
     if has_text:
         params["plugindata[onlinetext_editor][text]"] = _format_online_text(online_text, online_text_is_html)
@@ -535,18 +796,22 @@ def save_assignment_draft(
     new_status_data = _status(assignid)
     new_submission = _submission(new_status_data)
     new_files_raw = _current_files(new_submission)
-    new_files: list[SubmittedFile] = [
-        {"filename": f["filename"], "filesize": f["filesize"]} for f in new_files_raw
-    ]
+    new_files = _submitted_files(new_files_raw)
 
-    if uploaded_names:
-        present = {f["filename"] for f in new_files}
-        missing = [n for n in uploaded_names if n not in present]
-        if missing:
+    if touches_files:
+        actual_files = {(f["filepath"], f["filename"]) for f in new_files_raw}
+        if actual_files != expected_files:
+            missing = sorted(_display_name(fp, n) for fp, n in expected_files - actual_files)
+            unexpected = sorted(_display_name(fp, n) for fp, n in actual_files - expected_files)
+            details: list[str] = []
+            if missing:
+                details.append(f"missing expected file(s): {', '.join(missing)}")
+            if unexpected:
+                details.append(f"unexpected file(s) present: {', '.join(unexpected)}")
             raise MoodleAPIError(
                 "save_unverified",
-                f"The save call went through, but the uploaded file(s) could not be found in the "
-                f"submission afterwards: {', '.join(missing)}. Check the assignment on Moodle.",
+                f"The save call went through, but the submission files afterwards do not match what was saved "
+                f"({'; '.join(details)}). Check the assignment on Moodle.",
                 "save_assignment_draft",
             )
 
@@ -565,6 +830,10 @@ def save_assignment_draft(
         next_step = (
             "Saved as a draft (not handed in yet). Call submit_assignment_for_grading to hand it in "
             "after the user confirms."
+        )
+    if kept_files:
+        next_step += (
+            " Note: kept files were re-uploaded, so teachers will see their modification time as now."
         )
 
     return {
@@ -604,9 +873,7 @@ def submit_assignment_for_grading(
         )
 
     current_files_raw = _current_files(submission)
-    current_files: list[SubmittedFile] = [
-        {"filename": f["filename"], "filesize": f["filesize"]} for f in current_files_raw
-    ]
+    current_files = _submitted_files(current_files_raw)
     current_text = _current_text(submission)
     text_words = _word_count(current_text)
 
@@ -662,7 +929,7 @@ def submit_assignment_for_grading(
         )
 
     late = effective_due > 0 and now > effective_due
-    code = _fingerprint(assignid, submission, current_files_raw, current_text)
+    code = _fingerprint(assignid, submission, current_files_raw, current_text, purpose="submit")
 
     if not confirmation or not confirmation.strip():
         note_parts = [
@@ -735,9 +1002,7 @@ def submit_assignment_for_grading(
     new_submission = _submission(new_status_data)
     new_status = new_submission.get("status")
     new_files_raw = _current_files(new_submission)
-    new_files: list[SubmittedFile] = [
-        {"filename": f["filename"], "filesize": f["filesize"]} for f in new_files_raw
-    ]
+    new_files = _submitted_files(new_files_raw)
     new_text = _current_text(new_submission)
     new_words = _word_count(new_text)
     new_ext = int(new_lastattempt.get("extensionduedate") or 0)
@@ -775,4 +1040,164 @@ def submit_assignment_for_grading(
         "submitted": new_submitted,
         "changed": True,
         "note": note,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool 3: remove_assignment_submission
+# ---------------------------------------------------------------------------
+
+
+def remove_assignment_submission(
+    assignid: int,
+    confirmation: str | None = None,
+) -> RemoveResult:
+    """Preview removing a submission (no confirmation) or permanently remove it (with confirmation)."""
+    assignment, course_name = _assignment(assignid)
+    assign_name = api._name(assignment.get("name", ""))
+    status_data = _status(assignid)
+    lastattempt = status_data.get("lastattempt") or {}
+    submission = _submission(status_data)
+    status_str = submission.get("status")
+
+    current_files_raw = _current_files(submission)
+    current_files = _submitted_files(current_files_raw)
+    current_text = _current_text(submission)
+    text_words = _word_count(current_text)
+
+    if not submission or (status_str in {"new", "reopened"} and not current_files and not text_words):
+        return {
+            "assignment": assign_name,
+            "course": course_name,
+            "status": status_str,
+            "files": current_files,
+            "online_text_words": text_words,
+            "confirmation": None,
+            "removed": False,
+            "note": "Nothing to remove: this assignment currently has no submission files or online text.",
+        }
+
+    if not lastattempt.get("canedit"):
+        raise MoodleAPIError(
+            "cannot_edit",
+            "This assignment cannot be edited right now: it may be past the cut-off date, locked, graded, "
+            "or already handed in (then a teacher must revert it to draft).",
+            "remove_assignment_submission",
+        )
+
+    is_team = bool(assignment.get("teamsubmission")) or bool(lastattempt.get("teamsubmission"))
+    code = _fingerprint(assignid, submission, current_files_raw, current_text, purpose="remove")
+
+    if not confirmation or not confirmation.strip():
+        if current_files:
+            file_names = ", ".join(f["filename"] for f in current_files)
+            files_desc = f"{len(current_files)} file(s) ({file_names})"
+        else:
+            files_desc = "no files"
+        text_desc = f"online text ({text_words} word(s))" if text_words else "no online text"
+
+        note_parts = [
+            f"Preview only — nothing has been removed yet. This will permanently delete {files_desc} "
+            f"and {text_desc}, returning the submission to 'not submitted'. This cannot be undone "
+            "(the files will be gone from Moodle)."
+        ]
+        if status_str == "submitted":
+            note_parts.append(
+                "This assignment is currently handed in: removing the submission means it is no longer handed in."
+            )
+        if is_team:
+            note_parts.append(
+                "This is a team assignment: removing it removes the group's submission, and Moodle may refuse "
+                "the request via web services."
+            )
+        note_parts.append(
+            f"Show these details to the user, and only after they confirm call remove_assignment_submission "
+            f"again with confirmation='{code}'."
+        )
+        return {
+            "assignment": assign_name,
+            "course": course_name,
+            "status": status_str,
+            "files": current_files,
+            "online_text_words": text_words,
+            "confirmation": code,
+            "removed": False,
+            "note": " ".join(note_parts),
+        }
+
+    if not hmac.compare_digest(confirmation.strip(), code):
+        raise MoodleAPIError(
+            "confirmation_mismatch",
+            "The submission changed since the preview, or the confirmation code is wrong: "
+            "call remove_assignment_submission again without confirmation and show the user the new preview.",
+            "remove_assignment_submission",
+        )
+
+    userid = api._get_user_id()
+    logger.info(f"Removing submission for assignment {assignid}")
+    try:
+        resp = get_moodle_api_data(
+            APIFunction.mod_assign_remove_submission,
+            params={"userid": str(userid), "assignid": str(assignid)},
+            use_original_data=True,
+        )
+    except MoodleAPIError as exc:
+        if (
+            exc.error_code in _UNKNOWN_REMOVE_FN_CODES
+            or "external function" in exc.message.lower()
+            or "external_functions" in exc.message.lower()
+        ):
+            raise MoodleAPIError(
+                exc.error_code,
+                f"{exc.message} (This Moodle site may be too old to support mod_assign_remove_submission, "
+                "or the web service may not allow it.)",
+                exc.function,
+            ) from None
+        raise
+    moodle.forget(APIFunction.mod_assign_get_submission_status, {"assignid": str(assignid)})
+
+    ok = isinstance(resp, dict) and bool(resp.get("status"))
+    warnings = _extract_warnings(resp)
+    if not ok or warnings:
+        warning_codes = {w.get("warningcode") for w in warnings if isinstance(w, dict)}
+        msg = _format_warnings(warnings) if warnings else "Moodle reported status=false without details."
+        if is_team and "submissionnotfoundtoremove" in warning_codes:
+            msg += (
+                " For team assignments, Moodle's mod_assign_remove_submission checks only your individual "
+                "submission record and may answer 'not found' even when the group has a submission; "
+                "remove the group submission in the browser instead."
+            )
+        raise MoodleAPIError(
+            "remove_failed",
+            msg,
+            APIFunction.mod_assign_remove_submission.value,
+        )
+
+    new_status_data = _status(assignid)
+    new_submission = _submission(new_status_data)
+    new_status = new_submission.get("status")
+    new_files_raw = _current_files(new_submission)
+    new_files = _submitted_files(new_files_raw)
+    new_text = _current_text(new_submission)
+    new_words = _word_count(new_text)
+
+    still_has_content = bool(new_files_raw or new_words)
+    bad_status = bool(new_submission) and new_status not in {"new", "reopened"}
+    if still_has_content or bad_status:
+        raise MoodleAPIError(
+            "remove_unverified",
+            f"The remove call went through, but Moodle still shows submission content or status "
+            f"'{new_status}' ({len(new_files)} file(s), {new_words} word(s)). Check the assignment on Moodle.",
+            "remove_assignment_submission",
+        )
+
+    return {
+        "assignment": assign_name,
+        "course": course_name,
+        "status": new_status,
+        "files": new_files,
+        "online_text_words": new_words,
+        "confirmation": None,
+        "removed": True,
+        "note": "Submission removed. All files and online text have been deleted from Moodle.",
     }

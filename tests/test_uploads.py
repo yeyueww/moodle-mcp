@@ -13,7 +13,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from fake_submission_moodle import ASSIGN_ID, REST_URL, FakeSubmissionMoodle
-from moodle_mcp import api, moodle, serve_http, server, submissions, uploads
+from moodle_mcp import api, files, moodle, serve_http, server, submissions, uploads
 from moodle_mcp.files import FileReadError
 from moodle_mcp.moodle import MoodleAPIError
 
@@ -62,6 +62,8 @@ def fake_moodle(monkeypatch):
     fake = FakeSubmissionMoodle()
     monkeypatch.setattr(moodle, "MOODLE_URL", REST_URL)
     monkeypatch.setattr(moodle, "get_token", lambda: fake.token)
+    monkeypatch.setattr(files, "MOODLE_URL", REST_URL)
+    monkeypatch.setattr(files, "get_token", lambda: fake.token)
     monkeypatch.setattr(moodle.requests, "post", fake.post)
     monkeypatch.delenv(submissions.UPLOAD_DIR_ENV, raising=False)
     monkeypatch.setattr(api, "to_json_file", lambda *a, **k: None)

@@ -80,8 +80,8 @@ def run(name, arguments=None):
     return data, "\n".join(texts)
 
 
-# Write tools are tested separately in tests/test_submissions.py.
-WRITE_TOOLS = {"save_assignment_draft", "submit_assignment_for_grading"}
+# Write tools are tested separately in tests/test_submissions.py and tests/test_submission_edits.py.
+WRITE_TOOLS = {"save_assignment_draft", "submit_assignment_for_grading", "remove_assignment_submission"}
 
 
 def test_the_harness_covers_every_tool():
