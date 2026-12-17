@@ -1,5 +1,6 @@
 import json
 import os
+import re
 
 from dotenv import load_dotenv
 
@@ -38,3 +39,32 @@ def getenv(key: str, default: str = None) -> str:
         ENV_LOADED = True
 
     return os.getenv(key, default)
+
+
+_CJK_DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
+
+
+def _cjk_number(numeral: str) -> int | None:
+    """一 to 九十九 (and plain digits) as an int."""
+    if numeral.isdigit():
+        return int(numeral)
+    if "十" in numeral:
+        tens, _, ones = numeral.partition("十")
+        value = (_CJK_DIGITS.get(tens, 0) if tens else 1) * 10 + (_CJK_DIGITS.get(ones, 0) if ones else 0)
+        return value if all(c in _CJK_DIGITS for c in tens + ones) else None
+    return _CJK_DIGITS.get(numeral) if len(numeral) == 1 else None
+
+
+def normalize(text: str) -> str:
+    """Lower case, with chapter numbers written one way: 第六章 / Ch. 6 / CH6 -> "chapter 6"."""
+    def chapter(match):
+        number = _cjk_number(match.group(1))
+        return f" chapter {number} " if number is not None else match.group(0)
+
+    lowered = re.sub(r"第\s*([零一二三四五六七八九十\d]{1,3})\s*章", chapter, text.lower())
+    return re.sub(r"(?<![a-z])ch(?:apter|ap)?[\s_.\-]*(\d{1,2})(?!\d)", chapter, lowered)
+
+
+def search_text(text: str) -> str:
+    """Text as search compares it: normalized, with every run of white space one space."""
+    return " ".join(normalize(text).split())

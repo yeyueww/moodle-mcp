@@ -1,4 +1,5 @@
-"""List course files and read their contents, without writing anything to disk.
+"""List course files and read their contents, without writing anything to disk (unless
+MOODLE_MCP_TEXT_STORE asks for the text read to be kept on disk: see textstore.py).
 
 Remote MCP clients such as Claude connectors cannot receive files, so instead of
 downloading, ``read_course_file`` fetches a file into memory and returns its text
@@ -22,7 +23,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 import requests
 from typing_extensions import TypedDict
 
+from . import textstore
 from .activities import html_to_text
+from .logger import logger
 from .moodle import (
     APIFunction,
     MOODLE_URL,
@@ -33,7 +36,7 @@ from .moodle import (
     get_token,
     register_cache_clear,
 )
-from .utils import getenv
+from .utils import getenv, search_text
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 # Cloudflare and other proxies cut requests off at about 100 seconds; leave room to parse.
@@ -72,6 +75,7 @@ def clear_cache() -> None:
 
 
 register_cache_clear(clear_cache)
+register_cache_clear(textstore.clear)
 
 
 def _file_cache_budget() -> int:
@@ -341,7 +345,7 @@ def _collect_pages(label: str, texts, indexes: list[int], max_chars: int):
     return "\n".join(parts), shown, None
 
 
-def _read_pdf(data: bytes, pages: str | None, max_chars: int):
+def _read_pdf(data: bytes, pages: str | None, max_chars: int, seen: dict[int, str] | None = None):
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(data))
@@ -357,6 +361,8 @@ def _read_pdf(data: bytes, pages: str | None, max_chars: int):
         return extracted[index]
 
     text, shown, next_page = _collect_pages("Page", page_text, indexes, max_chars)
+    if seen is not None:
+        seen.update(extracted)
     blank_pages = [index for index in shown if not extracted.get(index, "").strip()]
     return text, total, shown, next_page, blank_pages
 
@@ -690,7 +696,7 @@ def _shape_text(shape, slide_part=None, slide_number: int = 1) -> list[str]:
     return lines
 
 
-def _read_pptx(data: bytes, pages: str | None, max_chars: int):
+def _read_pptx(data: bytes, pages: str | None, max_chars: int, seen: dict[int, str] | None = None):
     from pptx import Presentation
 
     slides = list(Presentation(io.BytesIO(data)).slides)
@@ -704,7 +710,10 @@ def _read_pptx(data: bytes, pages: str | None, max_chars: int):
             notes = slide.notes_slide.notes_text_frame.text.strip()
             if notes:
                 lines.append(f"[Speaker notes]\n{notes}")
-        return "\n".join(lines)
+        text = "\n".join(lines)
+        if seen is not None:
+            seen[index] = text
+        return text
 
     indexes = _parse_pages(pages, len(slides))
     text, shown, next_page = _collect_pages("Slide", slide_text, indexes, max_chars)
@@ -1017,11 +1026,14 @@ def read_course_file(courseid: int, moduleid: int, filename: str | None = None,
     try:
         if as_images and kind == "pdf":
             return _render_page_images(courseid, metadata, data, pages)
-        return _render(courseid, metadata, kind, data, pages, offset, max_chars)
+        seen: dict[int, str] = {}
+        result = _render(courseid, metadata, kind, data, pages, offset, max_chars, seen)
     except FileReadError:
         raise
     except Exception as e:  # a malformed or unusual file the parser cannot handle
         raise FileReadError(f"Could not read {metadata['filename']!r} as {kind}: {type(e).__name__}") from None
+    _remember(courseid, metadata, fileurl, kind, seen)
+    return result
 
 
 def _render_page_images(courseid: int, metadata: dict, data: bytes, pages: str | None) -> list[str | Image]:
@@ -1036,12 +1048,14 @@ def _render_page_images(courseid: int, metadata: dict, data: bytes, pages: str |
 
 
 def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | None,
-            offset: int, max_chars: int) -> list[str | Image]:
+            offset: int, max_chars: int, seen: dict[int, str] | None = None) -> list[str | Image]:
+    """The tool's answer for a file; seen gets the text of every page extracted ({0: text} when
+    the file has no pages)."""
     if kind == "image":
         return [_header(courseid, metadata), _image(data)]
 
     if kind == "pdf":
-        text, total, shown, next_page, blank_pages = _read_pdf(data, pages, max_chars)
+        text, total, shown, next_page, blank_pages = _read_pdf(data, pages, max_chars, seen)
         extra = f"Showing {_label('page', shown)} {_ranges(shown)} of {total}."
         if next_page:
             extra += f" Truncated at {max_chars} characters; call again with pages=\"{next_page}-\" for the rest."
@@ -1086,7 +1100,7 @@ def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | 
         return result
 
     if kind == "pptx":
-        text, total, shown, next_page, notes = _read_pptx(data, pages, max_chars)
+        text, total, shown, next_page, notes = _read_pptx(data, pages, max_chars, seen)
         extra = f"Showing {_label('slide', shown)} {_ranges(shown)} of {total}."
         if next_page:
             extra += f" Truncated at {max_chars} characters; call again with pages=\"{next_page}-\" for the rest."
@@ -1100,6 +1114,8 @@ def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | 
         full = html_to_text(_decode_text(data)) or ""
     else:
         full = _decode_text(data)
+    if seen is not None:
+        seen[0] = full
     offset = max(0, int(offset))
     if offset and offset >= len(full):
         raise FileReadError(f"offset {offset} is past the end of the text ({len(full)} characters)")
@@ -1109,6 +1125,52 @@ def _render(courseid: int, metadata: dict, kind: str, data: bytes, pages: str | 
     if end < len(full):
         extra += f" Truncated; call again with offset={end} for the rest."
     return [_header(courseid, metadata, extra) + "\n\n" + text]
+
+
+# ---------------------------------------------------------------------------
+# The text read, kept for search (textstore.py)
+# ---------------------------------------------------------------------------
+
+PAGED_KINDS = {"pdf", "pptx"}
+
+
+def text_owner() -> str | None:
+    """Whose stored text this is: this site and user, so a new token does not lose it."""
+    if not textstore.enabled():
+        return None
+    info = get_moodle_api_data(APIFunction.core_webservice_get_site_info)
+    userid = info.get("userid") if isinstance(info, dict) else None
+    if not userid:
+        return None
+    site = urlsplit(MOODLE_URL or "")
+    return hashlib.sha256(f"{site.netloc}{site.path.split('/webservice/', 1)[0]}|{userid}".encode()).hexdigest()
+
+
+def url_key(fileurl: str) -> str:
+    """A file's URL without its query (forcedownload, token), as its text is stored under."""
+    parts = urlsplit(fileurl)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def _remember(courseid: int, metadata: dict, fileurl: str, kind: str, seen: dict[int, str]) -> None:
+    """Store the text just read so that search can look inside it; never fail the read."""
+    if not seen or kind == "image":
+        return
+    try:
+        owner = text_owner()
+        if owner is None:
+            return
+        kept, room = {}, textstore.MAX_FILE_CHARS
+        for page in sorted(seen):
+            if room <= 0:
+                break
+            text = seen[page][:room]
+            room -= len(text)
+            kept[page] = (text, search_text(text))
+        textstore.remember(owner, courseid, metadata["moduleid"], url_key(fileurl),
+                           int(metadata["filesize"] or 0), int(metadata["timemodified"] or 0), kind, kept)
+    except Exception as e:
+        logger.warning(f"Could not keep the text of {metadata['filename']!r} for search: {type(e).__name__}: {e}")
 
 
 def _label(word: str, indexes: list[int]) -> str:

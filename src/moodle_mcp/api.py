@@ -26,7 +26,8 @@ from .moodle import (
     format_moodle_array_params,
     get_moodle_api_data,
 )
-from .utils import to_json_file
+from . import files, textstore
+from .utils import normalize as _normalize, search_text, to_json_file
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +137,28 @@ class SearchResult(TypedDict):
     url: str
     content: str
     course_name: str | None
+
+
+class FileTextMatch(TypedDict):
+    title: str
+    url: str
+    course_name: str | None
+    courseid: int
+    moduleid: int
+    filename: str
+    filepath: str
+    section: str
+    page: int | None
+    offset: int | None
+    snippet: str
+
+
+class SearchReport(TypedDict):
+    results: list[SearchResult]
+    file_text_matches: list[FileTextMatch]
+    files_searched: int
+    pages_searched: int
+    note: str
 
 
 class RecentGrade(TypedDict):
@@ -792,52 +815,185 @@ def _grade_table_items(data: dict) -> list[GradeItem]:
 # ---------------------------------------------------------------------------
 
 
-def search_course_materials(query: str) -> list[SearchResult]:
+MAX_TEXT_MATCHES = 20
+MAX_TEXT_MATCHES_PER_FILE = 3
+
+
+def search_course_materials(query: str, file_text: bool = True) -> SearchReport:
     """Search the user's course materials for a query string.
 
     Moodle global search (core_search_*) is an optional subsystem that is
     disabled by default and needs a configured search engine, so it cannot be
     relied on. Instead we search client-side over the contents of the enrolled
     courses, matching section names, activity names, file names and activity
-    descriptions. A result has the whole query in it, or every word of it.
+    descriptions, and the text of the files already read with read_course_file
+    (textstore.py) unless file_text is false. A result has the whole query in it,
+    or every word of it.
     """
-    needle = " ".join(_normalize(query).split())
+    needle = search_text(query)
     # "Chapter 6" / "第六章" / "ch6" is one term, so "6" alone does not match every date.
     terms = re.findall(r"chapter \d+|\S+", needle)
     results: list[SearchResult] = []
-    if not needle:
-        return results
+    ranked: list[tuple[tuple[bool, int], FileTextMatch, textstore.Page]] = []
+    files_searched = pages_searched = 0
+    if needle:
+        owner = _text_owner() if file_text else None
+        stored = textstore.courses(owner) if owner else set()
+        for course in get_my_courses():
+            try:
+                sections = get_course_content(course["id"])
+            except MoodleAPIError as e:
+                logger.warning(f"Skipping course {course['id']} in search: {e}")
+                continue
+            results.extend(_name_matches(course, sections, needle, terms))
+            if course["id"] in stored:
+                try:
+                    found, searched, pages = _text_matches(owner, course, sections, needle, terms)
+                except Exception as e:
+                    logger.warning(f"Could not search the file text of course {course['id']}: {e}")
+                    continue
+                ranked.extend(found)
+                files_searched += searched
+                pages_searched += pages
 
-    for course in get_my_courses():
-        try:
-            sections = get_course_content(course["id"])
-        except MoodleAPIError as e:
-            logger.warning(f"Skipping course {course['id']} in search: {e}")
-            continue
+    ranked.sort(key=lambda item: item[0], reverse=True)  # stable: files keep their order on a tie
+    matches = [_with_snippet(owner, match, page, needle, terms) for _, match, page in ranked[:MAX_TEXT_MATCHES]]
+    logger.info(f"Search for '{query}' matched {len(results)} materials by name and "
+                f"{len(ranked)} pages in {files_searched} files read")
+    return {
+        "results": results,
+        "file_text_matches": matches,
+        "files_searched": files_searched,
+        "pages_searched": pages_searched,
+        "note": _search_note(files_searched, pages_searched, len(ranked)),
+    }
 
-        for section in sections:
-            section_name = section.get("name") or ""
-            for module in section.get("modules", []):
-                name = module.get("name") or ""
-                filenames = [
-                    c.get("filename", "")
-                    for c in (module.get("contents") or [])
-                    if isinstance(c, dict)
-                ]
-                haystack = " ".join(_normalize(" ".join([name, section_name, *filenames,
-                                                          module.get("description") or ""])).split())
-                if needle in haystack or all(term in haystack for term in terms):
-                    results.append(
-                        {
-                            "title": name,
-                            "url": module.get("url") or "",
-                            "content": section_name,
-                            "course_name": course.get("fullname"),
-                        }
-                    )
 
-    logger.info(f"Search for '{query}' matched {len(results)} materials")
+def _name_matches(course: Course, sections: list[CourseSection], needle: str, terms: list[str]) -> list[SearchResult]:
+    results: list[SearchResult] = []
+    for section in sections:
+        section_name = section.get("name") or ""
+        for module in section.get("modules", []):
+            name = module.get("name") or ""
+            filenames = [
+                c.get("filename", "")
+                for c in (module.get("contents") or [])
+                if isinstance(c, dict)
+            ]
+            haystack = search_text(" ".join([name, section_name, *filenames, module.get("description") or ""]))
+            if needle in haystack or all(term in haystack for term in terms):
+                results.append(
+                    {
+                        "title": name,
+                        "url": module.get("url") or "",
+                        "content": section_name,
+                        "course_name": course.get("fullname"),
+                    }
+                )
     return results
+
+
+def _text_owner() -> str | None:
+    try:
+        return files.text_owner()
+    except Exception as e:
+        logger.warning(f"File text is not searched: {e}")
+        return None
+
+
+def _text_matches(owner: str, course: Course, sections: list[CourseSection], needle: str,
+                  terms: list[str]) -> tuple[list[tuple[tuple[bool, int], FileTextMatch, textstore.Page]], int, int]:
+    """Pages of a course's files read so far that match, ranked, with how many files and pages were searched.
+
+    Only the text of a file as Moodle lists it now counts: a file replaced since it was read
+    (another size or time) or removed is not searched. The matches have no snippet yet: only
+    those shown get one (_with_snippet), as it needs the page's text as read.
+    """
+    module_urls = {m["id"]: m.get("url") or "" for section in sections for m in section["modules"]}
+    current = {files.url_key(fileurl): metadata for metadata, fileurl in files._files(course["id"])}
+    found: list[tuple[tuple[bool, int], FileTextMatch, textstore.Page]] = []
+    searched: set[str] = set()
+    pages = 0
+    file_hits: list[tuple[tuple[bool, int], FileTextMatch, textstore.Page]] = []
+    last_url = None
+    for page in textstore.pages(owner, course["id"]) + [None]:
+        if page is None or page.url != last_url:
+            file_hits.sort(key=lambda item: item[0], reverse=True)
+            found.extend(file_hits[:MAX_TEXT_MATCHES_PER_FILE])
+            file_hits = []
+        if page is None:
+            break
+        last_url = page.url
+        metadata = current.get(page.url)
+        if metadata is None or (int(metadata["filesize"] or 0), int(metadata["timemodified"] or 0)) \
+                != (page.filesize, page.timemodified):
+            continue
+        searched.add(page.url)
+        pages += 1
+        whole = needle in page.norm
+        if not whole and not all(term in page.norm for term in terms):
+            continue
+        hits = page.norm.count(needle) if whole else sum(page.norm.count(term) for term in terms)
+        paged = page.kind in files.PAGED_KINDS
+        file_hits.append(((whole, hits), {
+            "title": metadata["module"],
+            "url": module_urls.get(metadata["moduleid"], ""),
+            "course_name": course.get("fullname"),
+            "courseid": course["id"],
+            "moduleid": metadata["moduleid"],
+            "filename": metadata["filename"],
+            "filepath": metadata["filepath"],
+            "section": metadata["section"],
+            "page": page.page + 1 if paged else None,
+            "offset": None,
+            "snippet": "",
+        }, page))
+    return found, len(searched), pages
+
+
+def _with_snippet(owner: str, match: FileTextMatch, page: textstore.Page, needle: str,
+                  terms: list[str]) -> FileTextMatch:
+    """A match with a snippet of the page around the query and, for a file without pages, the
+    offset to read from. Normalized text stands in when the query is not there as written."""
+    text = textstore.text(owner, page.url, page.page)
+    position = _match_position(text, needle, terms)
+    if position is None:
+        return {**match, "snippet": _snippet(page.norm, _match_position(page.norm, needle, terms) or 0)}
+    offset = None if page.kind in files.PAGED_KINDS else max(0, position - 200)
+    return {**match, "offset": offset, "snippet": _snippet(text, position)}
+
+
+def _match_position(text: str, needle: str, terms: list[str]) -> int | None:
+    """Where in a text the query is: the whole of it, else its earliest word.
+
+    None when it is not there as written: normalizing found it ("chapter 6" for 第六章, or words
+    on two lines), and the caller looks in the normalized text instead."""
+    lowered = text.lower()
+    whole = lowered.find(needle)
+    if whole >= 0:
+        return whole
+    positions = [p for p in (lowered.find(term) for term in terms) if p >= 0]
+    return min(positions) if positions else None
+
+
+def _snippet(text: str, position: int, before: int = 80, after: int = 220) -> str:
+    start, end = max(0, position - before), min(len(text), position + after)
+    return ("…" if start else "") + " ".join(text[start:end].split()) + ("…" if end < len(text) else "")
+
+
+def _search_note(files_searched: int, pages_searched: int, matched_pages: int) -> str:
+    if not textstore.enabled():
+        return (f"Matched names, section titles, file names and descriptions only: file text is not kept "
+                f"({textstore.TEXT_STORE_ENV}=off).")
+    if not files_searched:
+        return ("Matched names, section titles, file names and descriptions only: no file has been read yet. "
+                "read_course_file keeps the text of the pages it reads, and later searches look inside it.")
+    note = (f"Also searched the text of the {files_searched} file(s) read so far ({pages_searched} pages); "
+            "other files were matched by name only. A file text match gives the page (or offset) to pass "
+            "to read_course_file.")
+    if matched_pages > MAX_TEXT_MATCHES:
+        note += f" Showing the best {MAX_TEXT_MATCHES} of {matched_pages} matching pages."
+    return note
 
 
 # ---------------------------------------------------------------------------
@@ -1488,7 +1644,7 @@ def find_relevant_materials(assignid: int) -> RelevantMaterials:
     if keywords:
         seen = {item["url"] for item in content_items}
         try:
-            for r in search_course_materials(" ".join(keywords[:3]))[:10]:
+            for r in search_course_materials(" ".join(keywords[:3]), file_text=False)["results"][:10]:
                 if r.get("url") in seen:
                     continue
                 search_results.append(
@@ -1891,30 +2047,6 @@ def _find_assignment(assignid: int, tool: str) -> Assignment:
     if not assignment:
         raise MoodleAPIError("not_found", f"Assignment {assignid} not found", tool)
     return assignment
-
-
-_CJK_DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")}
-
-
-def _cjk_number(numeral: str) -> int | None:
-    """一 to 九十九 (and plain digits) as an int."""
-    if numeral.isdigit():
-        return int(numeral)
-    if "十" in numeral:
-        tens, _, ones = numeral.partition("十")
-        value = (_CJK_DIGITS.get(tens, 0) if tens else 1) * 10 + (_CJK_DIGITS.get(ones, 0) if ones else 0)
-        return value if all(c in _CJK_DIGITS for c in tens + ones) else None
-    return _CJK_DIGITS.get(numeral) if len(numeral) == 1 else None
-
-
-def _normalize(text: str) -> str:
-    """Lower case, with chapter numbers written one way: 第六章 / Ch. 6 / CH6 -> "chapter 6"."""
-    def chapter(match):
-        number = _cjk_number(match.group(1))
-        return f" chapter {number} " if number is not None else match.group(0)
-
-    lowered = re.sub(r"第\s*([零一二三四五六七八九十\d]{1,3})\s*章", chapter, text.lower())
-    return re.sub(r"(?<![a-z])ch(?:apter|ap)?[\s_.\-]*(\d{1,2})(?!\d)", chapter, lowered)
 
 
 def _keywords(text: str | None, limit: int = 30) -> list[str]:

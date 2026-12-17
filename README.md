@@ -19,7 +19,7 @@ The server exposes the following tools.
 | `get_my_courses` | Get all courses the current user is enrolled in |
 | `get_course_content` | Get a course's sections (with summaries) and activities (with dates, restrictions, files and short descriptions) |
 | `get_activity_details` | Full description of any activity, even when it is not shown on the course page; for quizzes also time limit, attempts allowed, grading method, access rules, your attempts and best grade |
-| `search_course_materials` | Search across all course materials by query string |
+| `search_course_materials` | Search every course by activity, section and file names and descriptions, and inside the text of files already read with `read_course_file` (with the page and a snippet of each match) |
 | `get_course_announcements` | Get announcements from course news forums, optionally filtered by course ID |
 | `get_recent_activity` | Get recent activity and updates across courses since a given time |
 
@@ -159,6 +159,7 @@ The password then lives in the server's environment: keep the env file readable 
 | `MOODLE_MCP_TIMEZONE` | no | Time zone for dates and for what counts as today and this week, as an IANA name. Default `Asia/Taipei` |
 | `MOODLE_MCP_CACHE` | no | In-process caching for read-only Moodle API calls (per-function TTL) and fetched file bytes. Enabled by default; set to `0`, `false` or `off` to disable |
 | `MOODLE_MCP_FILE_CACHE_MB` | no | Total memory budget in MiB for the in-process fetched file byte LRU cache (default `64`, 10-minute TTL; `0` disables) |
+| `MOODLE_MCP_TEXT_STORE` | no | Where the text of files read is kept for `search_course_materials`: in memory until the server stops (default), `off` to keep none, `disk` for `texts.sqlite3` beside the token file, or a file path. The file is created readable by you only; it holds your course materials' text |
 | `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
 
 Requests send the token in the POST body, not the URL, so it stays out of proxy and access logs. Read-only Moodle API responses are cached in memory per token with function-specific TTLs (bounded to 512 entries), and fetched course file bytes are cached in a 64 MiB LRU (10-minute TTL) so paging through a document does not re-download it.
@@ -167,7 +168,13 @@ Requests send the token in the POST body, not the URL, so it stays out of proxy 
 
 `read_course_file` fetches a file from Moodle's `/webservice/pluginfile.php` into memory with token
 authentication (the Moodle mobile web service allows this) and returns its contents. Nothing is
-written to disk.
+written to disk unless `MOODLE_MCP_TEXT_STORE` says to.
+
+The text of every page it reads is kept (in memory by default) so that `search_course_materials`
+can look inside files already read. There is no full-text index: even 25 million characters
+(10,000 pages) take a plain substring scan about 0.2-0.3 s, and substrings find two-character
+Chinese words such as 矩陣 that FTS5's trigram tokenizer misses. A file replaced on Moodle
+since it was read is not searched until it is read again.
 
 - PDFs and slides: pick pages with `pages`, 1-based, such as `3`, `2-5` or `1,4,7-`. Other text: start
   from a character with `offset`. `max_chars` defaults to 60,000 (at most 140,000), and the result

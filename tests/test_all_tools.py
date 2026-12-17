@@ -5,6 +5,7 @@ down the problems found when each tool was run against the real site.
 """
 
 import asyncio
+import io
 import json
 import re
 
@@ -279,9 +280,103 @@ def test_chapter_in_a_file_name_is_found():
 def test_search_treats_a_chapter_as_one_term():
     data, _ = run("search_course_materials", {"query": "Chapter 6"})
     # The second is in the programming course's section "第六章 指標".
-    assert [r["title"] for r in data] == ["Bilingual Terminology (Chapter 6 Integrals)", "Pointers slides"]
+    assert [r["title"] for r in data["results"]] == ["Bilingual Terminology (Chapter 6 Integrals)", "Pointers slides"]
     data, _ = run("search_course_materials", {"query": "第七章"})
-    assert [r["title"] for r in data] == ["7ppt"]
+    assert [r["title"] for r in data["results"]] == ["7ppt"]
+
+
+@pytest.fixture
+def slides(monkeypatch):
+    """Module 380217 holds two slides, one with a Chinese term on it."""
+    from pptx import Presentation
+
+    presentation = Presentation()
+    for title, body in [("Riemann sums", "Area under a curve"), ("第六章 積分應用", "矩陣分解與 eigenvalue 的關係")]:
+        slide = presentation.slides.add_slide(presentation.slide_layouts[1])
+        slide.shapes.title.text, slide.placeholders[1].text = title, body
+    output = io.BytesIO()
+    presentation.save(output)
+    return serve(monkeypatch, "20261207.pptx", output.getvalue(),
+                 "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+
+
+def serve(monkeypatch, filename, body, mimetype):
+    """Make module 380217's file this one."""
+    item = next(m for s in fake.CONTENTS[fake.CALC] for m in s["modules"] if m["id"] == 380217)
+    content = dict(item["contents"][0], filename=filename, filesize=len(body), mimetype=mimetype,
+                   fileurl=f"https://m/webservice/pluginfile.php/1/mod_resource/content/1/{filename}")
+    monkeypatch.setitem(item, "contents", [content])
+    monkeypatch.setattr(files.requests, "post", lambda *a, **k: Response(body))
+    return content
+
+
+def search(query):
+    data, _ = run("search_course_materials", {"query": query})
+    return data
+
+
+def test_search_looks_inside_the_files_already_read(slides):
+    before = search("矩陣")
+    assert before["file_text_matches"] == [] and before["files_searched"] == 0
+    assert "no file has been read yet" in before["note"]
+
+    run("read_course_file", {"courseid": fake.CALC, "moduleid": 380217})
+    data = search("矩陣")  # a two-character word, which a trigram index would miss
+    assert data["results"] == []
+    [match] = data["file_text_matches"]
+    assert (match["title"], match["filename"], match["page"], match["offset"]) == \
+        ("Slides for 20261207", "20261207.pptx", 2, None)
+    assert match["moduleid"] == 380217 and match["url"].endswith("id=380217")
+    assert "矩陣分解" in match["snippet"]
+    assert (data["files_searched"], data["pages_searched"]) == (1, 2)
+    # Every word on one page; chapters written either way.
+    assert [m["page"] for m in search("Eigenvalue 矩陣")["file_text_matches"]] == [2]
+    [chapter] = search("chapter 6")["file_text_matches"]  # the slide says 第六章
+    assert chapter["page"] == 2 and "chapter 6 積分應用" in chapter["snippet"]
+    assert search("Riemann 矩陣")["file_text_matches"] == []  # on different pages
+
+
+def test_a_match_deep_in_a_text_file_gives_the_offset_to_read_from(monkeypatch):
+    text = "Week 1 notes\n" + "填充文字。" * 2000 + "\n期末考範圍：矩陣與行列式\n" + "結尾。" * 100
+    serve(monkeypatch, "notes.txt", text.encode("utf-8"), "text/plain")
+    run("read_course_file", {"courseid": fake.CALC, "moduleid": 380217})
+    [match] = search("行列式")["file_text_matches"]
+    assert match["page"] is None and match["offset"] > 9000
+    assert "期末考範圍：矩陣與行列式" in match["snippet"]
+    _, shown = run("read_course_file", {"courseid": fake.CALC, "moduleid": 380217,
+                                        "offset": match["offset"], "max_chars": 1000})
+    assert "矩陣與行列式" in shown
+
+
+def test_only_the_pages_read_are_searched(slides):
+    run("read_course_file", {"courseid": fake.CALC, "moduleid": 380217, "pages": "1"})
+    data = search("矩陣")
+    assert data["file_text_matches"] == [] and data["pages_searched"] == 1
+    assert [m["page"] for m in search("riemann")["file_text_matches"]] == [1]
+
+
+def test_a_replaced_file_is_not_searched(slides, monkeypatch):
+    run("read_course_file", {"courseid": fake.CALC, "moduleid": 380217})
+    monkeypatch.setitem(slides, "timemodified", slides["timemodified"] + 60)
+    data = search("矩陣")
+    assert data["file_text_matches"] == [] and data["files_searched"] == 0
+
+
+def test_file_text_can_be_kept_off_or_on_disk(slides, monkeypatch, tmp_path):
+    from moodle_mcp import textstore
+
+    monkeypatch.setenv(textstore.TEXT_STORE_ENV, "off")
+    run("read_course_file", {"courseid": fake.CALC, "moduleid": 380217})
+    data = search("矩陣")
+    assert data["file_text_matches"] == [] and "=off" in data["note"]
+
+    path = tmp_path / "texts.sqlite3"
+    monkeypatch.setenv(textstore.TEXT_STORE_ENV, str(path))
+    run("read_course_file", {"courseid": fake.CALC, "moduleid": 380217})
+    assert path.stat().st_mode & 0o777 == 0o600
+    textstore._db[1].close()
+    monkeypatch.setattr(textstore, "_db", None)  # as after a restart
+    assert [m["page"] for m in search("矩陣")["file_text_matches"]] == [2]
 
 
 def test_a_report_in_parts_is_written_part_by_part():

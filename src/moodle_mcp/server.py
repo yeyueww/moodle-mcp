@@ -101,8 +101,13 @@ def get_grades(courseid: int | None = None) -> list[api.CourseGrade] | list[api.
 
 
 @mcp.tool()
-def search_course_materials(query: str) -> list[api.SearchResult]:
-    """Search across all course materials by query string"""
+def search_course_materials(query: str) -> api.SearchReport:
+    """Search every course by activity and section names, file names and descriptions, and
+    inside the text of files already read with read_course_file (the note says how many).
+
+    A match has the whole query or every word of it; Chinese words match as written. results
+    are name matches; file_text_matches give the file, the page (PDF, slides) or character
+    offset (other files) and a snippet, to pass on to read_course_file."""
     return api.search_course_materials(query)
 
 
